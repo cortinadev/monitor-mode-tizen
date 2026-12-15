@@ -1,8 +1,9 @@
 /*
  * Base layer. The page must stay transparent: the HDMI video plane is shown behind the HTML
  * (tvwindow MAIN/BEHIND), so any opaque background would hide it.
- * Keep features within BROWSER_TARGET in vite.config.ts (Chromium 85): for example, flexbox
- * `gap` needs Chromium 84 and `inset` needs 87, which the build may not be able to lower.
+ * Keep features within BROWSER_TARGET in vite.config.ts (Chromium 85). The build lowers syntax
+ * such as nesting, `inset` and modern color functions, but passes through what the engine
+ * lacks, e.g. `aspect-ratio` (Chromium 88), `:has()` (105) or the `translate` property (104).
  */
 html,
 body {
