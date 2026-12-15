@@ -17,8 +17,10 @@ export interface InputSource {
 export interface VideoInfo {
   width: number;
   height: number;
-  /** Frequency reported for the signal. Not evidence of the panel refresh rate. */
+  /** Signal frequency normalised to Hz. Not evidence of the panel refresh rate. */
   reportedHz: number;
+  /** Value as returned by the platform: some TVs report hundredths of Hz (ADR 0002). */
+  rawFrequency: number;
 }
 
 /** Fields are null when the platform does not expose them. */
@@ -69,8 +71,8 @@ export interface MonitorPlatform {
   getDeviceInfo(): Promise<DeviceInfo>;
   /** Returns an unsubscribe function. */
   onVideoChange(cb: () => void): () => void;
-  /** Hands the screen to the native TV viewer. */
-  openNativeViewer(): Promise<void>;
+  /** Hands the screen to the native TV viewer, selecting `id` first when given. */
+  openNativeViewer(id?: SourceId): Promise<void>;
   /** Closes the app. */
   exit(): void;
   dispose(): void;

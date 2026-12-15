@@ -1,0 +1,28 @@
+/*
+ * Base layer. The page must stay transparent: the HDMI video plane is shown behind the HTML
+ * (tvwindow MAIN/BEHIND), so any opaque background would hide it.
+ * Keep features within BROWSER_TARGET in vite.config.ts (Chromium 85). The build lowers syntax
+ * such as nesting, `inset` and modern color functions, but passes through what the engine
+ * lacks, e.g. `aspect-ratio` (Chromium 88), `:has()` (105) or the `translate` property (104).
+ */
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+}
+
+/* P0-02 placeholder only; P0-03 replaces it. */
+.placeholder {
+  position: absolute;
+  top: 48px;
+  left: 48px;
+  margin: 0;
+  padding: 16px 24px;
+  border-radius: 8px;
+  background: rgba(16, 19, 23, 0.85);
+  color: #e4e7eb;
+  font: 28px/1.4 sans-serif;
+}

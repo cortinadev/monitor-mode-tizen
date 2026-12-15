@@ -1,0 +1,11 @@
+{
+  // Build tooling that runs in Node.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.node.tsbuildinfo",
+    "target": "ES2024",
+    "lib": ["ES2024"],
+    "types": ["node"]
+  },
+  "include": ["vite.config.ts"]
+}

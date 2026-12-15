@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Tizen TV web app manifest. `npm run build` copies it unchanged to dist/config.xml and
+  scripts/verify-dist.mjs checks it against package.json and the built files.
+
+  Every privilege must be justified in docs/api-research.md (AGENTS.md, principle 3).
+-->
+<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets"
+        id="https://github.com/cortinadev/monitor-mode-tizen" version="0.1.0" viewmodes="maximized">
+  <!--
+    Package ID: 10 alphanumeric characters, generated for this project (not from a sample).
+    Application ID: <package>.<name>. Keep both stable: changing them installs a different app.
+    Keep this element on one line: scripts/tv.sh reads the IDs with a line-based match.
+
+    required_version 6.5 (2022 TVs, Chromium 85) is a deliberate floor below the QN90F.
+    Samsung lists 2025 TVs as Tizen 9.0 with Chromium M120, but that is not confirmed on the
+    owner's unit yet. It is paired with BROWSER_TARGET in vite.config.ts: the package must not
+    install on a platform older than the engine the bundle is compiled for. Raise both together
+    once the real Tizen and Chromium versions are read on the TV.
+  -->
+  <tizen:application id="NFYmkn8Hp3.MonitorMode" package="NFYmkn8Hp3" required_version="6.5"/>
+  <tizen:profile name="tv-samsung"/>
+
+  <name>Monitor Mode</name>
+  <description>Shows an HDMI input full screen to use the TV as a computer monitor.</description>
+  <icon src="icon.png"/>
+  <content src="index.html"/>
+
+  <!-- tizen.tvwindow: show the HDMI source in the MAIN window behind the HTML layer. -->
+  <tizen:privilege name="http://tizen.org/privilege/tv.window"/>
+  <!-- tizen.tvinputdevice: register remote keys beyond the default navigation keys. -->
+  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+  <!--
+    tizen.application.launch: hand the screen over to org.tizen.tv-viewer (native TV).
+    Exact name taken from community TV web apps that call launch(); Samsung's Application
+    API page did not show the privilege for launch() when checked. Confirm on the TV.
+  -->
+  <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
+
+  <!--
+    Offline by design: no `internet` privilege and no <access> element, so the W3C access
+    policy (WARP) denies all network requests.
+    background-support="disable": the app is suspended when hidden; P0-03 reconciles state
+    on visibilitychange instead of running in the background.
+  -->
+  <tizen:setting screen-orientation="landscape" context-menu="disable"
+                 background-support="disable" encryption="disable"
+                 install-location="auto" hwkey-event="enable"/>
+</widget>

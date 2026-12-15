@@ -1,0 +1,40 @@
+# Type check, lint, unit tests and build on every push to main and every pull request.
+# No signing, no device access and no secrets: the signed .wgt is produced locally
+# (scripts/tv.sh), because the certificates must never leave the owner's machine.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Actions are pinned to commit SHAs; the comment gives the release tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      # Includes scripts/verify-dist.mjs: dist/ must stay a packageable, offline, classic-script app.
+      - run: npm run build
+      # The TV scripts cannot run here (no Tizen Studio); at least catch syntax errors.
+      - run: bash -n scripts/tv.sh
