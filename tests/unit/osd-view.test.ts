@@ -34,6 +34,8 @@ function snapshot(patch: Partial<OsdSnapshot> = {}): OsdSnapshot {
     focus: 0,
     dialogOpen: false,
     dialogFocus: 'continue',
+    dialogOptions: ['continue', 'native', 'exit'],
+    canLeave: true,
     diagnosticsPinned: false,
     errorNotice: null,
     ...patch,
@@ -91,6 +93,43 @@ describe('OsdView', () => {
     expect(rows.map((row) => row.classList.contains('is-focused'))).toEqual([true, false, false]);
   });
 
+  it('without a platform the dialog offers only Seguir and says to leave with Home', () => {
+    const model = new OsdModel(
+      { selectInput: vi.fn(), refreshInputs: vi.fn(), openNativeViewer: vi.fn(), exit: vi.fn() },
+      { canLeave: false },
+    );
+    model.setControllerState(state({ phase: 'active', current: 'HDMI:1' }));
+    model.handle('back'); // status -> hidden
+    model.handle('back'); // hidden -> dialog
+    const view = new OsdView(root, BUILD);
+    render(view, state({ phase: 'active', current: 'HDMI:1' }), model.snapshot());
+    const rows = [...root.querySelectorAll('.dialog-list .osd-item')];
+    expect(rows.map((row) => row.querySelector('.osd-name')?.textContent)).toEqual(['Seguir']);
+    const dialog = root.querySelector('.dialog');
+    expect(dialog?.querySelector('.dialog-title')?.textContent).toBe('La app no puede cerrarse sola en esta TV');
+    expect(dialog?.textContent).toContain('Para salir, pulsa el botón Home (casa) del mando.');
+    expect(dialog?.textContent).not.toContain('Salir de Monitor Mode');
+  });
+
+  it('the selector marks the chosen input and the one the TV reports when they differ', () => {
+    const view = new OsdView(root, BUILD);
+    render(view, state({ phase: 'active', current: 'HDMI:2', platformInput: 'HDMI:1' }), snapshot({ view: 'selector' }));
+    const rows = [...root.querySelectorAll('.osd-list .osd-item .osd-state')].map((cell) => cell.textContent);
+    expect(rows.slice(0, 2)).toEqual(['conectada · la TV informa esta', 'conectada · elegida']);
+  });
+
+  it('pinned diagnostics flag a pending absent read and a stable mismatch', () => {
+    const view = new OsdView(root, BUILD);
+    render(
+      view,
+      state({ phase: 'active', current: 'HDMI:2', platformInput: 'HDMI:1', inputMismatch: 'HDMI:1', signal: 'present', signalConfirming: true, signalCheckedAt: Date.now() }),
+      snapshot({ diagnosticsPinned: true }),
+    );
+    const text = root.querySelector('.diag')?.textContent ?? '';
+    expect(text).toContain('TV informaHDMI 1 (distinta de la elegida en 2 lecturas seguidas)');
+    expect(text).toContain('presente (leída ahora) · última lectura: ausente, pendiente de confirmar');
+  });
+
   it('platform text is rendered as text, never as HTML', () => {
     const view = new OsdView(root, BUILD);
     const error = new PlatformError('unknown', 'tvwindow.setSource', '<img src=x onerror="alert(1)">', '<b>X</b>');
@@ -138,6 +177,25 @@ describe('statusText', () => {
   it('changes say whether they restore or switch', () => {
     expect(statusText(state({ phase: 'switching', target: 'HDMI:2', switchReason: 'resume' }), none).title).toBe('Restaurando HDMI 2…');
     expect(statusText(state({ phase: 'switching', target: 'HDMI:2', switchReason: 'user' }), none).title).toBe('Cambiando a HDMI 2…');
+  });
+
+  it('a re-application after a late setSource restores and says why', () => {
+    expect(statusText(state({ phase: 'switching', target: 'HDMI:2', switchReason: 'reconcile' }), none)).toEqual({
+      title: 'Restaurando HDMI 2…',
+      detail: 'Un cambio anterior terminó tarde y pudo cambiar la imagen',
+      tone: 'normal',
+    });
+  });
+
+  it('never claims the chosen input while the TV reports another one', () => {
+    const text = statusText(state({ phase: 'active', current: 'HDMI:2', platformInput: 'HDMI:1', signal: 'present' }), none);
+    expect(text).toEqual({
+      title: 'La TV informa HDMI 1, no la entrada elegida',
+      detail: 'Elegida: HDMI 2. La app no cambia de entrada sola: elígela en el selector.',
+      tone: 'warn',
+    });
+    // A null report is not a mismatch: the chosen input is shown as usual.
+    expect(statusText(state({ phase: 'active', current: 'HDMI:2', platformInput: null, signal: 'present' }), none).title).toBe('HDMI 2 · señal presente');
   });
 
   it('errors name what failed', () => {

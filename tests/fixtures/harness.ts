@@ -121,6 +121,8 @@ export function noticeKinds(notices: readonly ControllerNotice[]): string[] {
         return 'no-input';
       case 'signal':
         return `signal:${notice.previous}->${notice.signal}`;
+      case 'input-mismatch':
+        return `input-mismatch:${notice.reported}!=${notice.expected}`;
       case 'error':
         return `error:${notice.error.operation}`;
     }

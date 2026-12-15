@@ -55,8 +55,10 @@ export function statusText(state: ControllerState, osd: OsdSnapshot): StatusText
       return { title: 'Iniciando…', detail: 'Buscando entradas HDMI', tone: 'normal' };
     case 'switching': {
       const name = state.target === null ? 'la entrada' : inputLabel(state.target);
-      const verb = state.switchReason === 'resume' ? 'Restaurando' : 'Cambiando a';
-      return { title: `${verb} ${name}…`, detail: null, tone: 'normal' };
+      const restoring = state.switchReason === 'resume' || state.switchReason === 'reconcile';
+      const detail =
+        state.switchReason === 'reconcile' ? 'Un cambio anterior terminó tarde y pudo cambiar la imagen' : null;
+      return { title: `${restoring ? 'Restaurando' : 'Cambiando a'} ${name}…`, detail, tone: 'normal' };
     }
     case 'idle':
       return {
@@ -74,6 +76,15 @@ export function statusText(state: ControllerState, osd: OsdSnapshot): StatusText
       return { title, detail, tone: 'error' };
     }
     case 'active': {
+      // Never claim the chosen input while the TV reports another one.
+      const reported = state.platformInput;
+      if (state.current !== null && reported !== null && reported !== state.current) {
+        return {
+          title: `La TV informa ${inputLabel(reported)}, no la entrada elegida`,
+          detail: `Elegida: ${inputLabel(state.current)}. La app no cambia de entrada sola: elígela en el selector.`,
+          tone: 'warn',
+        };
+      }
       const name = state.current === null ? 'Entrada' : inputLabel(state.current);
       let signal: string;
       if (state.signalSettling) signal = 'comprobando señal…';
@@ -103,7 +114,9 @@ function itemState(item: SelectorItem, state: ControllerState): string {
   if (item.kind !== 'input') return '';
   const input = state.inputs.find((candidate) => candidate.id === item.id);
   const parts = [input?.connected === true ? 'conectada' : 'desconectada'];
-  if (item.id === state.current) parts.push('activa');
+  const reportedElsewhere = state.platformInput !== null && state.platformInput !== state.current;
+  if (item.id === state.current) parts.push(reportedElsewhere ? 'elegida' : 'activa');
+  if (reportedElsewhere && item.id === state.platformInput) parts.push('la TV informa esta');
   if (item.id === state.target && state.phase === 'switching') parts.push('cambiando…');
   if (item.id === state.target && state.phase === 'error') parts.push('error');
   return parts.join(' · ');
@@ -132,7 +145,10 @@ export class OsdView {
   private readonly list = el('ul', 'osd-list');
   private readonly hint = el('p', 'osd-hint');
   private readonly dialog = el('section', 'dialog');
+  private readonly dialogTitle = el('p', 'dialog-title');
+  private readonly dialogNote = el('p', 'osd-detail');
   private readonly dialogList = el('ul', 'dialog-list');
+  private readonly dialogHint = el('p', 'osd-hint');
   private readonly diagnostics = el('aside', 'diag');
 
   constructor(root: HTMLElement, build: BuildInfo) {
@@ -140,11 +156,7 @@ export class OsdView {
     this.osd.setAttribute('role', 'status');
     this.osd.append(this.title, this.detail, this.list, this.hint);
     this.dialog.setAttribute('role', 'dialog');
-    this.dialog.append(
-      el('p', 'dialog-title', '¿Salir de Monitor Mode?'),
-      this.dialogList,
-      el('p', 'osd-hint', '▲▼ mover · OK elegir · Volver: seguir'),
-    );
+    this.dialog.append(this.dialogTitle, this.dialogNote, this.dialogList, this.dialogHint);
     for (const element of [this.osd, this.dialog, this.diagnostics]) element.hidden = true;
     root.append(this.osd, this.diagnostics, this.dialog);
   }
@@ -192,8 +204,18 @@ export class OsdView {
   private renderDialog(osd: OsdSnapshot): void {
     setVisible(this.dialog, osd.dialogOpen);
     if (!osd.dialogOpen) return;
+    if (osd.canLeave) {
+      this.dialogTitle.textContent = '¿Salir de Monitor Mode?';
+      this.dialogHint.textContent = '▲▼ mover · OK elegir · Volver: seguir';
+    } else {
+      // Without a platform the app can neither open the native TV nor close itself.
+      this.dialogTitle.textContent = 'La app no puede cerrarse sola en esta TV';
+      this.dialogHint.textContent = 'OK o Volver: seguir';
+    }
+    this.dialogNote.textContent = osd.canLeave ? '' : 'Para salir, pulsa el botón Home (casa) del mando.';
+    setVisible(this.dialogNote, !osd.canLeave);
     this.dialogList.textContent = '';
-    for (const option of Object.keys(DIALOG_LABELS) as DialogOption[]) {
+    for (const option of osd.dialogOptions) {
       const focused = option === osd.dialogFocus;
       const row = el('li', 'osd-item');
       row.classList.toggle('is-focused', focused);
@@ -210,6 +232,12 @@ export class OsdView {
     let signal = signalLabel(state.signal);
     if (state.signalSettling) signal = 'comprobando (margen tras el cambio)';
     else if (state.signalCheckedAt !== null) signal += ` (leída ${formatAgo(now - state.signalCheckedAt)})`;
+    if (state.signalConfirming) signal += ' · última lectura: ausente, pendiente de confirmar';
+    let reported = state.platformInput === null ? '—' : inputLabel(state.platformInput);
+    if (state.inputMismatch !== null) reported += ' (distinta de la elegida en 2 lecturas seguidas)';
+    else if (state.platformInput !== null && state.current !== null && state.platformInput !== state.current) {
+      reported += ' (distinta de la elegida)';
+    }
     let screenSaver: string;
     if (state.screenSaver === 'pending') screenSaver = 'pendiente';
     else if (state.screenSaver === 'disabled') screenSaver = 'desactivado (la TV aceptó la llamada)';
@@ -220,7 +248,7 @@ export class OsdView {
       ['Plataforma', this.build.platform],
       ['Estado', PHASE_LABELS[state.phase] + (state.suspended ? ' (app oculta)' : '')],
       ['Entrada', `${state.current === null ? '—' : inputLabel(state.current)}${target}`],
-      ['TV informa', state.platformInput === null ? '—' : inputLabel(state.platformInput)],
+      ['TV informa', reported],
       ['Señal', signal],
       ['Resolución', video === null ? 'sin datos' : `${String(video.width)}×${String(video.height)}`],
       ['Frecuencia', video === null ? 'sin datos' : `${formatHz(video.reportedHz)} Hz (bruto ${String(video.rawFrequency)})`],

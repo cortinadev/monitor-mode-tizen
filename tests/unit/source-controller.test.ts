@@ -32,6 +32,7 @@ import {
 const { callTimeoutMs, signalGraceMs, pollIntervalMs } = DEFAULT_TIMING;
 /** A setSource that answers after 3 s: within the timeout, but late for a newer request. */
 const OK_LATE = ok(3000);
+const OK_FAST = ok(0);
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -272,7 +273,10 @@ describe('call order fallback', () => {
 });
 
 describe('timeout', () => {
-  it('setSource without an answer: reverse order at 8 s, error with code timeout at 16 s', async () => {
+  it('setSource without an answer: error with code timeout at 8 s, without trying the reverse order', async () => {
+    // Was "reverse order at 8 s, error at 16 s". Decision B1/B5: a timeout is not a failure of
+    // the order (the TV may still complete the call), so the reverse order is tried only when
+    // the TV rejects or throws.
     const platform = new ScriptedPlatform();
     platform.setDefault('selectInput', HANG);
     const h = createHarness(platform);
@@ -281,37 +285,72 @@ describe('timeout', () => {
     const first = only(platform.callsTo('selectInput'));
 
     await advanceTo(first.at + callTimeoutMs - 1);
-    expect(platform.callsTo('showVideo')).toHaveLength(0);
     expect(h.state().phase).toBe('switching');
-
     await advanceTo(first.at + callTimeoutMs + SETTLE_MS);
-    expect(selects(h)).toEqual(['selectInput(HDMI:1)', 'showVideo', 'selectInput(HDMI:1)']);
-    const second = last(platform.callsTo('selectInput'));
-
-    await advanceTo(second.at + callTimeoutMs - 1);
-    expect(h.state().phase).toBe('switching');
-    await advanceTo(second.at + callTimeoutMs + SETTLE_MS);
-    expect(h.state().phase).toBe('error');
-    expect(h.state().error?.code).toBe('timeout');
-    expect(last(h.notices)).toMatchObject({ kind: 'switch-failed', target: 'HDMI:1' });
+    expect(h.state()).toMatchObject({ phase: 'error', current: null, target: 'HDMI:1' });
+    expect(h.state().error).toMatchObject({ code: 'timeout', operation: 'selectInput' });
+    expect(selects(h)).toEqual(['selectInput(HDMI:1)']);
+    expect(noticeKinds(h.notices)).toEqual(['switch-started:HDMI:1:startup', 'switch-failed:HDMI:1:timeout']);
+    expect(h.messages('error').some((message) => message.includes('sigue vigilada'))).toBe(true);
+    expect(h.messages('warn').some((message) => message.startsWith('Falló el orden'))).toBe(false);
   });
 
-  it('a late success after the timeout does not change the controller state', async () => {
+  it('a show() without an answer also fails at 8 s with no reverse order', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('showVideo', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ phase: 'error', target: 'HDMI:1' });
+    expect(h.state().error).toMatchObject({ code: 'timeout', operation: 'showVideo' });
+    expect(selects(h)).toEqual(['selectInput(HDMI:1)', 'showVideo']);
+  });
+
+  it('a timeout does not change the preferred order: the next change still starts with setSource', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    expect(selects(h)).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:2)', 'showVideo']);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2', callOrder: 'source-then-show' });
+  });
+
+  it('a new request after a timeout does not wait for the timed-out call', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    const requestedAt = Date.now();
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    expect(h.state().current).toBe('HDMI:2');
+    expect(last(platform.callsTo('selectInput')).at - requestedAt).toBeLessThan(SETTLE_MS);
+    // The timed-out call is still pending on the platform: nothing cancelled it.
+    expect(platform.callsTo('selectInput')[0]?.settled).toBe(false);
+  });
+
+  it('a late failure of the timed-out call changes nothing and is only logged', async () => {
+    // Replaces "a late success does not change the state": a late success now completes the
+    // change (decision a), see below), so only a late failure must leave everything as it was.
     const platform = new ScriptedPlatform();
     platform.setDefault('selectInput', HANG);
     const h = createHarness(platform);
     void h.controller.start();
-    await advance(2 * callTimeoutMs + 1000);
+    await advance(callTimeoutMs + 1000);
     expect(h.state().phase).toBe('error');
-    const statesBefore = h.states.length;
     const noticesBefore = h.notices.length;
+    const screenCallsBefore = selects(h).length;
 
-    for (const call of platform.callsTo('selectInput')) call.finish();
-    await settle();
-    expect(h.state().phase).toBe('error');
-    expect(h.state().current).toBeNull();
+    only(platform.callsTo('selectInput')).finish({ error: nativeError('tvwindow.setSource') });
+    await advance(signalGraceMs + pollIntervalMs);
+    expect(h.state()).toMatchObject({ phase: 'error', current: null, target: 'HDMI:1' });
     expect(h.notices).toHaveLength(noticesBefore);
-    expect(h.states).toHaveLength(statesBefore);
+    expect(selects(h)).toHaveLength(screenCallsBefore);
+    expect(h.messages('warn').some((message) => message.includes('fuera de plazo, con error'))).toBe(true);
   });
 });
 
@@ -400,10 +439,124 @@ describe('serialisation', () => {
   });
 });
 
-describe('timed-out setSource that completes later (delicate case)', () => {
+/**
+ * setSource calls that overlap one that has not timed out yet. A new request after a timeout is
+ * allowed to overlap the timed-out call (it must not wait for it indefinitely); nothing else is.
+ */
+function overlapsWithLiveSetSource(platform: ScriptedPlatform): string[] {
+  const calls = platform.callsTo('selectInput');
+  const overlaps: string[] = [];
+  calls.forEach((call, index) => {
+    for (const earlier of calls.slice(0, index)) {
+      const pending = earlier.settledAt === null || earlier.settledAt > call.at;
+      const timedOut = call.at - earlier.at >= callTimeoutMs;
+      if (pending && !timedOut) {
+        overlaps.push(`${String(call.args[0])}@${String(call.at)} overlaps ${String(earlier.args[0])}@${String(earlier.at)}`);
+      }
+    }
+  });
+  return overlaps;
+}
+
+describe('timed-out setSource that completes later: a) the change is still the latest', () => {
+  it('setSource answers at 9 s: error at 8 s, then show, confirmation with getSource, active, time logged', async () => {
+    // Replaces the B5 characterisation ("a slow but successful setSource is recorded as a failure
+    // of setSource → show"): the slow call is no longer an order failure.
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', ok(callTimeoutMs + 1000));
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ phase: 'error', target: 'HDMI:1' });
+    expect(platform.callsTo('showVideo')).toHaveLength(0);
+
+    await advance(1000);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:1', target: null, error: null, callOrder: 'source-then-show' });
+    expect(platform.sequence(['selectInput', 'showVideo', 'getActiveInput'])).toEqual([
+      'selectInput(HDMI:1)',
+      'showVideo',
+      'getActiveInput',
+    ]);
+    expect(noticeKinds(h.notices)).toEqual([
+      'switch-started:HDMI:1:startup',
+      'switch-failed:HDMI:1:timeout',
+      'switched:HDMI:1:source-then-show',
+    ]);
+    expect(h.messages('warn')).toContain('setSource de HDMI 1 (cambio #1) terminó bien tras 9 s, fuera de plazo');
+    expect(h.messages('info').some((message) => /HDMI 1 mostrada con setSource → show, confirmada con getSource; el cambio tardó 9(,\d)? s/.test(message))).toBe(true);
+    expect(h.messages('warn').some((message) => message.startsWith('Funcionó') || message.startsWith('Falló el orden'))).toBe(false);
+    expect(platform.maxSelectInFlight).toBe(1);
+    expect(h.store.lastInput()).toBe('HDMI:1');
+
+    // The preferred order did not change either.
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    expect(selects(h).slice(-2)).toEqual(['selectInput(HDMI:2)', 'showVideo']);
+  });
+
+  it('show() answers late: nothing else to call, confirmation and active', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('showVideo', ok(callTimeoutMs + 500));
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    expect(h.state().phase).toBe('error');
+    await advance(1000);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:1' });
+    expect(selects(h)).toEqual(['selectInput(HDMI:1)', 'showVideo']);
+  });
+
+  it('show → setSource order: a late setSource has nothing left to call before confirming', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', reject(nativeError('tvwindow.setSource')));
+    const h = await started(platform);
+    expect(h.state().callOrder).toBe('show-then-source');
+    platform.script('selectInput', ok(callTimeoutMs + 500));
+    void h.controller.selectInput('HDMI:2');
+    await advance(callTimeoutMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ phase: 'error', target: 'HDMI:2' });
+    await advance(1000);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2', callOrder: 'show-then-source' });
+    expect(selects(h).slice(3)).toEqual(['showVideo', 'selectInput(HDMI:2)']);
+  });
+
+  it('when getSource does not confirm the input, the change stays failed', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    only(platform.callsTo('selectInput')).finish();
+    // Something else moves the TV before the confirmation reads it.
+    platform.tvInput = 'HDMI:2';
+    await settle();
+    expect(h.state()).toMatchObject({ phase: 'error', current: null, target: 'HDMI:1' });
+    expect(h.messages('warn')).toContain('El cambio a HDMI 1 no se confirma: la TV informa HDMI 2');
+    expect(h.notices.some((notice) => notice.kind === 'switched')).toBe(false);
+  });
+
+  it('a late success while the app is hidden does nothing; resume applies the input', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    h.controller.suspend();
+    only(platform.callsTo('selectInput')).finish();
+    await settle();
+    expect(platform.callsTo('showVideo')).toHaveLength(0);
+    h.controller.resume();
+    await settle();
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:1' });
+    expect(selects(h)).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:1)', 'showVideo']);
+  });
+});
+
+describe('timed-out setSource that completes later: b) a newer request exists', () => {
   /**
-   * Startup to HDMI 1: setSource never answers in either order, so the change fails at 16 s.
-   * The user then picks HDMI 2, which works. Afterwards the TV completes the first setSource.
+   * Startup to HDMI 1: setSource never answers, so the change fails at 8 s. The user then picks
+   * HDMI 2, which works. Afterwards the TV completes the first setSource.
+   * (Was: HANG, HANG and an error at 16 s; with no reverse order after a timeout, one HANG.)
    */
   async function lateCompletionAfterUserChange(): Promise<{
     h: Harness<ScriptedPlatform>;
@@ -411,10 +564,10 @@ describe('timed-out setSource that completes later (delicate case)', () => {
     noticesBeforeLate: number;
   }> {
     const platform = new ScriptedPlatform();
-    platform.script('selectInput', HANG, HANG);
+    platform.script('selectInput', HANG);
     const h = createHarness(platform);
     void h.controller.start();
-    await advance(2 * callTimeoutMs + 1000);
+    await advance(callTimeoutMs + 1000);
     expect(h.state().phase).toBe('error');
 
     void h.controller.selectInput('HDMI:2');
@@ -423,7 +576,7 @@ describe('timed-out setSource that completes later (delicate case)', () => {
     expect(platform.tvInput).toBe('HDMI:2');
 
     const hung = platform.callsTo('selectInput').filter((call) => !call.settled);
-    expect(hung).toHaveLength(2);
+    expect(hung).toHaveLength(1);
     await advance(2000);
     const noticesBeforeLate = h.notices.length;
     // HDMI 1's setSource finally completes on the TV.
@@ -432,21 +585,25 @@ describe('timed-out setSource that completes later (delicate case)', () => {
     return { h, hung, noticesBeforeLate };
   }
 
-  it('what happens today: the TV shows HDMI 1, the app says HDMI 2, only a diagnostics warning tells', async () => {
-    const { h } = await lateCompletionAfterUserChange();
-    expect(h.platform.tvInput).toBe('HDMI:1');
-    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2', platformInput: 'HDMI:1' });
-    expect(h.messages('warn')).toContain('La TV informa como fuente activa HDMI 1; la app eligió HDMI 2');
-    // Nothing reaches the OSD: no notice after the switch to HDMI 2.
-    expect(noticeKinds(h.notices).slice(-1)).toEqual(['switched:HDMI:2:source-then-show']);
+  it('applied: the newer input is applied once more and the OSD says so', async () => {
+    // Replaces "what happens today: the TV shows HDMI 1, the app says HDMI 2".
+    const { h, noticesBeforeLate } = await lateCompletionAfterUserChange();
+    expect(h.platform.tvInput).toBe('HDMI:2');
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2', platformInput: 'HDMI:2', inputMismatch: null });
+    expect(h.platform.sequence(['selectInput'])).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:2)', 'selectInput(HDMI:2)']);
+    expect(noticeKinds(h.notices.slice(noticesBeforeLate))).toEqual([
+      'switch-started:HDMI:2:reconcile',
+      'switched:HDMI:2:source-then-show',
+    ]);
+    expect(h.messages('warn')).toContain('El setSource tardío de HDMI 1 pudo cambiar la imagen: se reaplica HDMI 2 una vez');
   });
 
-  it.fails('BUG: the screen should end on the input the controller reports as current', async () => {
+  it('the screen ends on the input the controller reports as current', async () => {
     const { h } = await lateCompletionAfterUserChange();
     expect(h.platform.tvInput).toBe(h.state().current);
   });
 
-  it.fails('BUG: a mismatch between the TV and the chosen input should be surfaced (notice or phase)', async () => {
+  it('a mismatch between the TV and the chosen input is surfaced (notice or phase) or resolved', async () => {
     const { h, noticesBeforeLate } = await lateCompletionAfterUserChange();
     const reported = h.state().platformInput;
     const later = h.notices.slice(noticesBeforeLate);
@@ -457,12 +614,16 @@ describe('timed-out setSource that completes later (delicate case)', () => {
     expect(surfaced).toBe(true);
   });
 
-  it.fails('BUG: setSource calls should never overlap (brief §5: serialise physical changes)', async () => {
+  it('setSource calls overlap only with one that already timed out', async () => {
+    // Was "setSource calls should never overlap" (maxSelectInFlight 1). Decision B1: a request
+    // after a timeout must not wait indefinitely for the timed-out call, so that overlap is
+    // allowed; any other one is not, and the re-application waits for nothing live.
     const { h } = await lateCompletionAfterUserChange();
-    expect(h.platform.maxSelectInFlight).toBe(1);
+    expect(overlapsWithLiveSetSource(h.platform)).toEqual([]);
+    expect(h.platform.maxSelectInFlight).toBe(2);
   });
 
-  it.fails('BUG: same mismatch when the hung change is superseded by a newer request', async () => {
+  it('same when the hung change is superseded by a newer request before its timeout', async () => {
     const platform = new ScriptedPlatform();
     platform.script('selectInput', HANG);
     const h = createHarness(platform);
@@ -477,44 +638,167 @@ describe('timed-out setSource that completes later (delicate case)', () => {
     hung.finish();
     await advance(signalGraceMs + 2 * pollIntervalMs);
     expect(platform.tvInput).toBe(h.state().current);
+    expect(platform.sequence(['selectInput'])).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:2)', 'selectInput(HDMI:2)']);
+    expect(overlapsWithLiveSetSource(platform)).toEqual([]);
   });
 
-  /** First setSource times out but succeeds at 9 s; the retry's setSource is refused meanwhile. */
-  async function lateSuccessAfterFailedRetry(): Promise<Harness<ScriptedPlatform>> {
+  it('in progress: the late call lands during the newer setSource; it is re-applied once, after it', async () => {
     const platform = new ScriptedPlatform();
-    platform.script('selectInput', ok(callTimeoutMs + 1000), reject(nativeError('tvwindow.setSource', 'UnknownError')));
+    platform.script('selectInput', HANG, ok(3000));
     const h = createHarness(platform);
     void h.controller.start();
-    await advance(callTimeoutMs + 2000);
+    await advance(callTimeoutMs + SETTLE_MS);
+    void h.controller.selectInput('HDMI:2');
+    await advance(1000);
+    const newer = last(platform.callsTo('selectInput'));
+    expect(newer.settled).toBe(false);
+    only(platform.callsTo('selectInput').filter((call) => call.args[0] === 'HDMI:1')).finish();
+    await advance(5000);
+    expect(platform.sequence(['selectInput'])).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:2)', 'selectInput(HDMI:2)']);
+    const reapply = last(platform.callsTo('selectInput'));
+    expect(reapply.at).toBeGreaterThanOrEqual(newer.settledAt ?? Number.POSITIVE_INFINITY);
+    expect(overlapsWithLiveSetSource(platform)).toEqual([]);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2' });
+    expect(platform.tvInput).toBe('HDMI:2');
+  });
+
+  it('a late call that lands before the newer setSource starts needs no re-application', async () => {
+    // HDMI 1 hangs; the newer change waits in listInputs; HDMI 1 lands; only then HDMI 2's
+    // setSource runs, so it is the newest call and nothing is applied again.
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    platform.script('listInputs', ok(2000));
+    void h.controller.selectInput('HDMI:2');
+    await advance(500);
+    only(platform.callsTo('selectInput')).finish();
+    await advance(5000);
+    expect(platform.sequence(['selectInput'])).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:2)']);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2' });
+    expect(platform.tvInput).toBe('HDMI:2');
+  });
+
+  it('when the newer change failed, nothing is re-applied', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    platform.script('selectInput', reject(nativeError('tvwindow.setSource')), reject(nativeError('tvwindow.setSource')));
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    expect(h.state()).toMatchObject({ phase: 'error', target: 'HDMI:2' });
+    platform.callsTo('selectInput')[0]?.finish();
+    await advance(signalGraceMs + pollIntervalMs);
+    expect(platform.callsTo('selectInput')).toHaveLength(3);
+    expect(h.state()).toMatchObject({ phase: 'error', target: 'HDMI:2' });
+    expect(h.messages('warn').some((message) => message.startsWith('No se reaplica ninguna entrada'))).toBe(true);
+  });
+
+  it('a late show() of an older change re-applies nothing: show() does not choose the input', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('showVideo', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    platform.callsTo('showVideo')[0]?.finish();
+    await advance(signalGraceMs + pollIntervalMs);
+    expect(platform.sequence(['selectInput'])).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:2)']);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2' });
+  });
+
+  it('no loops: a re-application that also times out and lands late is not re-applied again; the mismatch is shown', async () => {
+    const platform = new ScriptedPlatform();
+    // HDMI 1 (startup) hangs, HDMI 2 (user) works, the re-application of HDMI 2 hangs, HDMI 3 works.
+    platform.script('selectInput', HANG, OK_FAST, HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    platform.callsTo('selectInput')[0]?.finish();
+    await settle();
+    expect(h.state()).toMatchObject({ phase: 'switching', target: 'HDMI:2', switchReason: 'reconcile' });
+    await advance(callTimeoutMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ phase: 'error', target: 'HDMI:2' });
+
+    void h.controller.selectInput('HDMI:3');
+    await settle();
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:3' });
+    // The re-application's setSource lands late, over HDMI 3.
+    platform.callsTo('selectInput')[2]?.finish();
     await advance(signalGraceMs + 3 * pollIntervalMs);
-    return h;
-  }
-
-  it('what happens today when the retry fails but the timed-out call then succeeds: error shown, TV on the input', async () => {
-    const h = await lateSuccessAfterFailedRetry();
-    expect(h.platform.tvInput).toBe('HDMI:1');
-    expect(h.state()).toMatchObject({ phase: 'error', current: null, target: 'HDMI:1', platformInput: null });
-    // With no previous input, polling only refreshes the list: getSource is never read.
-    expect(h.platform.callsTo('getActiveInput')).toHaveLength(0);
+    expect(platform.sequence(['selectInput'])).toEqual([
+      'selectInput(HDMI:1)',
+      'selectInput(HDMI:2)',
+      'selectInput(HDMI:2)',
+      'selectInput(HDMI:3)',
+    ]);
+    expect(platform.tvInput).toBe('HDMI:2');
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:3', inputMismatch: 'HDMI:2' });
+    expect(noticeKinds(h.notices).filter((kind) => kind.startsWith('input-mismatch'))).toEqual(['input-mismatch:HDMI:2!=HDMI:3']);
+    expect(h.messages('warn').some((message) => message.startsWith('No se reaplica otra vez'))).toBe(true);
   });
+});
 
-  it.fails('BUG: after a failed change the poll should keep reading what the TV shows (runSwitch comment)', async () => {
-    const h = await lateSuccessAfterFailedRetry();
-    expect(h.state().platformInput).toBe('HDMI:1');
-  });
-
-  it('a slow but successful setSource is recorded as a failure of setSource → show (misleading for P0 question 10)', async () => {
-    // Characterisation, not an assertion of correctness: the first setSource takes 9 s and
-    // succeeds. The controller gives up at 8 s, runs show → setSource, and reports that order as
-    // the one that worked, and keeps preferring it for the rest of the session.
+describe('polling with nothing shown (B3)', () => {
+  it('after a failed change, polling reads the TV source and signal for the diagnostics', async () => {
     const platform = new ScriptedPlatform();
-    platform.script('selectInput', ok(callTimeoutMs + 1000));
-    const h = createHarness(platform);
-    void h.controller.start();
-    await advance(callTimeoutMs + 2000);
-    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:1', callOrder: 'show-then-source' });
-    expect(h.messages('warn')).toContain('Funcionó show → setSource tras fallar setSource → show');
-    expect(platform.maxSelectInFlight).toBe(2);
+    platform.script('selectInput', reject(nativeError('tvwindow.setSource')), reject(nativeError('tvwindow.setSource')));
+    const h = await started(platform);
+    expect(h.state()).toMatchObject({ phase: 'error', current: null, target: 'HDMI:1' });
+    // Replaces "what happens today: getSource is never read": the TV shows HDMI 1 after all.
+    platform.tvInput = 'HDMI:1';
+    await advance(signalGraceMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ platformInput: 'HDMI:1', signal: 'present', phase: 'error' });
+    expect(h.state().signalCheckedAt).not.toBeNull();
+    expect(h.messages('info')).toContain('Sin entrada mostrada, la TV informa como fuente: HDMI 1');
+    // Reading never changes the input.
+    await advance(3 * pollIntervalMs);
+    expect(platform.callsTo('selectInput')).toHaveLength(2);
+    expect(platform.callsTo('getActiveInput').length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('a failed discovery resumes the normal startup when polling reads the list again', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('listInputs', reject(nativeError('systeminfo.getPropertyValue(VIDEOSOURCE)')));
+    const h = await started(platform, MemoryStore.withLastInput('HDMI:2'));
+    expect(h.state()).toMatchObject({ phase: 'error', target: null });
+    await advance(pollIntervalMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2', error: null });
+    expect(noticeKinds(h.notices)).toEqual([
+      'error:systeminfo.getPropertyValue(VIDEOSOURCE)',
+      'switch-started:HDMI:2:startup',
+      'switched:HDMI:2:source-then-show',
+    ]);
+    expect(h.messages('info')).toContain('La lista de entradas responde de nuevo: se retoma el arranque');
+  });
+
+  it('a recovered discovery with nothing connected goes to idle and clears the old error', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('listInputs', reject(nativeError('systeminfo.getPropertyValue(VIDEOSOURCE)')));
+    platform.inputs = [input(1, false)];
+    const h = await started(platform);
+    await advance(pollIntervalMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ phase: 'idle', error: null });
+    expect(last(noticeKinds(h.notices))).toBe('no-input');
+  });
+
+  it('no automatic startup once the user has chosen, even if that change failed', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('listInputs', reject(nativeError('systeminfo.getPropertyValue(VIDEOSOURCE)')));
+    platform.script('selectInput', reject(nativeError('tvwindow.setSource')), reject(nativeError('tvwindow.setSource')));
+    const h = await started(platform);
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    expect(h.state()).toMatchObject({ phase: 'error', current: null, target: 'HDMI:2' });
+    await advance(signalGraceMs + 3 * pollIntervalMs);
+    expect(platform.sequence(['selectInput'])).toEqual(['selectInput(HDMI:2)', 'selectInput(HDMI:2)']);
+    expect(h.state().phase).toBe('error');
   });
 });
 
@@ -605,11 +889,10 @@ describe('signal', () => {
     expect(h.platform.callsTo('selectInput')).toHaveLength(1);
   });
 
-  it.fails('DEVIATION (brief §5 "debounce configurable"): a one-read signal drop on a mode change should not be notified', async () => {
+  it('a one-read signal drop on a mode change is not notified (debounce, B4)', async () => {
     // The PC changes mode (e.g. HDR on/off, 60 -> 165 Hz): the TV fires a resolution event and
-    // the signal drops for a moment. The event makes the controller read at once, so a single
-    // `absent` read pops the OSD ("sin señal") and the next `present` read pops it again.
-    // ControllerTiming has no debounce setting.
+    // the signal drops for a moment. The event makes the controller read at once; a single
+    // `absent` read must not pop the OSD.
     const h = await started();
     await advance(signalGraceMs + SETTLE_MS);
     h.platform.signal = 'absent';
@@ -620,12 +903,75 @@ describe('signal', () => {
     expect(h.notices.filter((notice) => notice.kind === 'signal')).toEqual([]);
   });
 
-  it('no signal on the first read after a change is notified', async () => {
+  it('no signal on the first reads after a change is notified once the debounce confirms it', async () => {
+    // Was: notified on the first read. Decision B4 applies the debounce to every `absent`,
+    // the first read after a change included; meanwhile the OSD keeps "comprobando señal…".
     const platform = new ScriptedPlatform();
     platform.signal = 'absent';
     const h = await started(platform);
     await advance(signalGraceMs + SETTLE_MS);
+    expect(h.state()).toMatchObject({ signal: 'unknown', signalSettling: true, signalConfirming: true });
+    expect(h.notices.some((notice) => notice.kind === 'signal')).toBe(false);
+    await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ signal: 'absent', signalSettling: false, signalConfirming: false });
     expect(last(h.notices)).toMatchObject({ kind: 'signal', signal: 'absent' });
+    expect(h.messages('info')).toContain('Señal de HDMI 1 tras el cambio: ausente');
+  });
+
+  it('a lost signal is shown after ~2 s and two reads; the raw read is logged at once', async () => {
+    const h = await started();
+    await advance(signalGraceMs + SETTLE_MS);
+    h.platform.signal = 'absent';
+    await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ signal: 'present', signalConfirming: true });
+    expect(h.messages('info').some((message) => message.startsWith('Señal de HDMI 1: lectura «ausente»'))).toBe(true);
+    expect(h.notices.some((notice) => notice.kind === 'signal')).toBe(false);
+    await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ signal: 'absent', signalConfirming: false });
+    expect(noticeKinds(h.notices).filter((kind) => kind.startsWith('signal'))).toEqual(['signal:present->absent']);
+  });
+
+  it('two absent reads closer than the debounce time wait for a third one', async () => {
+    const h = await started();
+    await advance(signalGraceMs + SETTLE_MS);
+    h.platform.signal = 'absent';
+    h.platform.emitVideoChange();
+    await settle();
+    h.platform.emitVideoChange();
+    await settle();
+    expect(h.platform.callsTo('getSignal')).toHaveLength(3);
+    expect(h.state()).toMatchObject({ signal: 'present', signalConfirming: true });
+    await advance(pollIntervalMs);
+    expect(h.state().signal).toBe('absent');
+  });
+
+  it('the debounce time is configurable in ControllerTiming', async () => {
+    const platform = new ScriptedPlatform();
+    const h = createHarness(platform, { timing: { ...DEFAULT_TIMING, signalAbsentDebounceMs: 7000 } });
+    void h.controller.start();
+    await advance(signalGraceMs + SETTLE_MS);
+    platform.signal = 'absent';
+    await advance(3 * pollIntervalMs);
+    // Reads at 0, 3 and 6 s since the first absent one: not 7 s yet.
+    expect(h.state()).toMatchObject({ signal: 'present', signalConfirming: true });
+    await advance(pollIntervalMs);
+    expect(h.state().signal).toBe('absent');
+  });
+
+  it('unknown applies at once and cancels a pending absent', async () => {
+    const h = await started();
+    await advance(signalGraceMs + SETTLE_MS);
+    h.platform.signal = 'absent';
+    await advance(pollIntervalMs);
+    expect(h.state().signalConfirming).toBe(true);
+    h.platform.signal = 'unknown';
+    await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ signal: 'unknown', signalConfirming: false });
+    h.platform.signal = 'absent';
+    await advance(pollIntervalMs);
+    // A new absent run starts from scratch.
+    expect(h.state()).toMatchObject({ signal: 'unknown', signalConfirming: true });
+    expect(h.messages('info')).toContain('Señal de HDMI 1: lectura «desconocida»; la ausencia no se confirma');
   });
 
   it('the TV reporting another active input is recorded and warned once', async () => {
@@ -635,6 +981,66 @@ describe('signal', () => {
     expect(h.state().platformInput).toBe('HDMI:2');
     expect(h.messages('warn').filter((message) => message.startsWith('La TV informa'))).toHaveLength(1);
     expect(h.state().current).toBe('HDMI:1');
+  });
+});
+
+describe('input mismatch', () => {
+  it('another HDMI reported in two consecutive polls is notified once and never changes the input', async () => {
+    const h = await started();
+    await advance(signalGraceMs + SETTLE_MS);
+    h.platform.tvInput = 'HDMI:2';
+    await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ platformInput: 'HDMI:2', inputMismatch: null });
+    expect(h.notices.some((notice) => notice.kind === 'input-mismatch')).toBe(false);
+    await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ platformInput: 'HDMI:2', inputMismatch: 'HDMI:2', current: 'HDMI:1', phase: 'active' });
+    expect(last(h.notices)).toEqual({ kind: 'input-mismatch', reported: 'HDMI:2', expected: 'HDMI:1' });
+    await advance(5 * pollIntervalMs);
+    expect(h.notices.filter((notice) => notice.kind === 'input-mismatch')).toHaveLength(1);
+    expect(h.platform.callsTo('selectInput')).toHaveLength(1);
+
+    h.platform.tvInput = 'HDMI:1';
+    await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ platformInput: 'HDMI:1', inputMismatch: null });
+  });
+
+  it('a null report is not a mismatch and breaks the streak', async () => {
+    const h = await started();
+    await advance(signalGraceMs + SETTLE_MS);
+    h.platform.tvInput = 'HDMI:2';
+    await advance(pollIntervalMs);
+    h.platform.tvInput = null;
+    await advance(pollIntervalMs);
+    h.platform.tvInput = 'HDMI:2';
+    await advance(pollIntervalMs);
+    expect(h.state().inputMismatch).toBeNull();
+    h.platform.tvInput = null;
+    for (let read = 0; read < 3; read += 1) await advance(pollIntervalMs);
+    expect(h.state()).toMatchObject({ platformInput: null, inputMismatch: null });
+    expect(h.notices.some((notice) => notice.kind === 'input-mismatch')).toBe(false);
+  });
+
+  it('a failed read neither confirms nor clears it', async () => {
+    const h = await started();
+    await advance(signalGraceMs + SETTLE_MS);
+    h.platform.tvInput = 'HDMI:2';
+    await advance(2 * pollIntervalMs);
+    expect(h.state().inputMismatch).toBe('HDMI:2');
+    h.platform.script('getActiveInput', reject(nativeError('tvwindow.getSource')));
+    await advance(pollIntervalMs);
+    expect(h.state().inputMismatch).toBe('HDMI:2');
+    expect(h.notices.filter((notice) => notice.kind === 'input-mismatch')).toHaveLength(1);
+  });
+
+  it('a new change clears it', async () => {
+    const h = await started();
+    await advance(signalGraceMs + SETTLE_MS);
+    h.platform.tvInput = 'HDMI:2';
+    await advance(2 * pollIntervalMs);
+    expect(h.state().inputMismatch).toBe('HDMI:2');
+    void h.controller.selectInput('HDMI:2');
+    await settle();
+    expect(h.state()).toMatchObject({ current: 'HDMI:2', inputMismatch: null, platformInput: null });
   });
 });
 
@@ -713,10 +1119,9 @@ describe('suspend and resume', () => {
     expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:1', error: null });
   });
 
-  it.fails('BUG: back to the foreground in the middle of a user change should keep the requested input', async () => {
+  it('back to the foreground in the middle of a user change keeps the requested input (B2)', async () => {
     // On the TV the page is paused while hidden, so a change that was running when the app was
-    // hidden is still pending when it comes back. resume() re-applies state.current (the old
-    // input) instead of the pending target, superseding the user's choice.
+    // hidden is still pending when it comes back: the pending target wins over state.current.
     const platform = new ScriptedPlatform();
     const h = await started(platform);
     platform.setDefault('selectInput', ok(5000));
@@ -835,6 +1240,86 @@ describe('listeners, native viewer and exit', () => {
     await done;
     expect(last(h.notices)).toMatchObject({ kind: 'error' });
     expect(last(noticeKinds(h.notices))).toBe('error:application.launch(org.tizen.tv-viewer)');
+  });
+
+  it('during a change: waits for its setSource, drops the rest of it and opens on its target', async () => {
+    const platform = new ScriptedPlatform();
+    const h = await started(platform);
+    platform.script('selectInput', ok(2000));
+    void h.controller.selectInput('HDMI:2');
+    await advance(500);
+    void h.controller.openNativeViewer();
+    await advance(3000);
+    const select = last(platform.callsTo('selectInput'));
+    const viewer = only(platform.callsTo('openNativeViewer'));
+    // The adapter's own setSource starts with the viewer call: never while another one is live.
+    expect(viewer.at).toBeGreaterThanOrEqual(select.settledAt ?? Number.POSITIVE_INFINITY);
+    expect(viewer.args).toEqual(['HDMI:2']);
+    expect(selects(h).slice(2)).toEqual(['selectInput(HDMI:2)']);
+    expect(h.notices.some((notice) => notice.kind === 'switched' && notice.input === 'HDMI:2')).toBe(false);
+
+    // The viewer takes the screen and the app is hidden; back in the foreground the target wins.
+    h.controller.suspend();
+    h.controller.resume();
+    await settle();
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2' });
+  });
+
+  it('queued changes are dropped: the viewer opens on the latest one, which never reaches the TV', async () => {
+    const platform = new ScriptedPlatform();
+    const h = await started(platform);
+    platform.script('selectInput', ok(2000));
+    void h.controller.selectInput('HDMI:2');
+    await advance(100);
+    void h.controller.selectInput('HDMI:3');
+    await advance(100);
+    void h.controller.openNativeViewer();
+    await advance(3000);
+    expect(platform.sequence(['selectInput'])).toEqual(['selectInput(HDMI:1)', 'selectInput(HDMI:2)']);
+    expect(only(platform.callsTo('openNativeViewer')).args).toEqual(['HDMI:3']);
+  });
+
+  it('after a timeout it does not wait for the timed-out setSource', async () => {
+    const platform = new ScriptedPlatform();
+    platform.script('selectInput', HANG);
+    const h = createHarness(platform);
+    void h.controller.start();
+    await advance(callTimeoutMs + SETTLE_MS);
+    const requestedAt = Date.now();
+    void h.controller.openNativeViewer();
+    await settle();
+    expect(only(platform.callsTo('openNativeViewer')).at - requestedAt).toBeLessThan(SETTLE_MS);
+    expect(only(platform.callsTo('openNativeViewer')).args).toEqual(['HDMI:1']);
+  });
+
+  it('a request made before the viewer starts replaces it', async () => {
+    const platform = new ScriptedPlatform();
+    const h = await started(platform);
+    platform.script('selectInput', ok(2000));
+    void h.controller.selectInput('HDMI:2');
+    await advance(500);
+    void h.controller.openNativeViewer();
+    void h.controller.selectInput('HDMI:3');
+    await advance(5000);
+    expect(platform.callsTo('openNativeViewer')).toHaveLength(0);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:3' });
+  });
+
+  it('if the viewer cannot open in the middle of a change, that change is completed', async () => {
+    const platform = new ScriptedPlatform();
+    const h = await started(platform);
+    platform.script('selectInput', ok(2000));
+    platform.script('openNativeViewer', reject(nativeError('application.launch(org.tizen.tv-viewer)', 'NotFoundError', 'not-supported')));
+    void h.controller.selectInput('HDMI:2');
+    await advance(500);
+    void h.controller.openNativeViewer();
+    await advance(3000);
+    expect(noticeKinds(h.notices).slice(-3)).toEqual([
+      'error:application.launch(org.tizen.tv-viewer)',
+      'switch-started:HDMI:2:user',
+      'switched:HDMI:2:source-then-show',
+    ]);
+    expect(h.state()).toMatchObject({ phase: 'active', current: 'HDMI:2' });
   });
 
   it('an exit failure becomes an error notice instead of an exception', async () => {

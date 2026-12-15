@@ -169,6 +169,35 @@ describe('exit dialog', () => {
     expect(calls).toEqual(['native', 'exit']);
   });
 
+  it('without a platform it offers only Seguir: nothing that would do nothing', () => {
+    const calls: string[] = [];
+    const model = new OsdModel(
+      {
+        selectInput: () => calls.push('select'),
+        refreshInputs: () => calls.push('refresh'),
+        openNativeViewer: () => calls.push('native'),
+        exit: () => calls.push('exit'),
+      },
+      { canLeave: false },
+    );
+    model.setControllerState(ACTIVE);
+    hideNow(model);
+    model.handle('back');
+    expect(model.snapshot()).toMatchObject({ dialogOpen: true, dialogFocus: 'continue', canLeave: false });
+    expect(model.snapshot().dialogOptions).toEqual(['continue']);
+    model.handle('down');
+    model.handle('down');
+    expect(model.snapshot().dialogFocus).toBe('continue');
+    model.handle('ok');
+    expect(model.snapshot().dialogOpen).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  it('with a platform it offers all three options', () => {
+    const { model } = setup();
+    expect(model.snapshot()).toMatchObject({ canLeave: true, dialogOptions: ['continue', 'native', 'exit'] });
+  });
+
   it('Back with the OSD visible closes the OSD instead of opening the dialog', () => {
     const { model } = setup();
     model.handle('back');
@@ -298,6 +327,17 @@ describe('controller notices', () => {
     model.notify({ kind: 'error', error: new PlatformError('unknown', 'exit', 'x') });
     model.notify({ kind: 'switched', input: 'HDMI:1', order: 'source-then-show' });
     expect(model.snapshot().errorNotice).toBeNull();
+    vi.advanceTimersByTime(AUTO_HIDE_MS);
+    expect(model.snapshot().view).toBe('hidden');
+  });
+
+  it('a stable input mismatch shows the status line, which then hides itself', () => {
+    const { model } = setup();
+    hideNow(model);
+    model.setControllerState(state({ phase: 'active', current: 'HDMI:1', platformInput: 'HDMI:2', inputMismatch: 'HDMI:2' }));
+    expect(model.snapshot().view).toBe('hidden');
+    model.notify({ kind: 'input-mismatch', reported: 'HDMI:2', expected: 'HDMI:1' });
+    expect(model.snapshot().view).toBe('status');
     vi.advanceTimersByTime(AUTO_HIDE_MS);
     expect(model.snapshot().view).toBe('hidden');
   });

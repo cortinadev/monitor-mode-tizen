@@ -137,14 +137,19 @@ describe('boot on the fake TV', () => {
 });
 
 describe('timed-out setSource that completes later, through the real adapter', () => {
-  /** Startup on HDMI 1 hangs in both orders; the user picks HDMI 2 from the selector; later the TV completes HDMI 1. */
+  /**
+   * Startup on HDMI 1 hangs and fails at 8 s; the user picks HDMI 2 from the selector; later the
+   * TV completes HDMI 1. (Was: two hangs and an error at 16 s; a timeout no longer tries the
+   * reverse order, so one hang.)
+   */
   async function scenario(): Promise<Rig> {
     const r = rig((tv) => {
-      tv.reply('setSource', HANG, HANG);
+      tv.reply('setSource', HANG);
     });
     void r.h.controller.start();
-    await advance(2 * callTimeoutMs + 1000);
+    await advance(callTimeoutMs + 1000);
     expect(r.h.state().phase).toBe('error');
+    expect(r.tv.callsTo('setSource')).toHaveLength(1);
     // switch-failed opened the selector on the failed input.
     expect(r.model.snapshot().view).toBe('selector');
     r.model.handle('down');
@@ -160,12 +165,15 @@ describe('timed-out setSource that completes later, through the real adapter', (
     return r;
   }
 
-  it('what happens today: the TV ends on HDMI 1 while the OSD says HDMI 2; only the pinned diagnostics show it', async () => {
+  it('HDMI 2 is applied once more: the TV, the OSD and the pinned diagnostics agree', async () => {
+    // Replaces "what happens today: the TV ends on HDMI 1 while the OSD says HDMI 2".
     const r = await scenario();
-    expect(r.tv.active?.number).toBe(1);
+    expect(r.tv.active?.number).toBe(2);
     expect(title(r)).toBe('HDMI 2 · señal presente');
-    expect(r.h.state().platformInput).toBe('HDMI:1');
-    expect(r.tv.maxSetSourceInFlight).toBe(3);
+    expect(r.h.state().platformInput).toBe('HDMI:2');
+    expect(r.tv.callsTo('setSource').map((call) => (call.args[0] as { number: number }).number)).toEqual([1, 2, 2]);
+    // Only the user's change overlapped the timed-out call; the re-application waited for nothing.
+    expect(r.tv.maxSetSourceInFlight).toBe(2);
 
     const root = document.getElementById('app');
     if (root === null) throw new Error('no root');
@@ -180,17 +188,56 @@ describe('timed-out setSource that completes later, through the real adapter', (
     expect(diagnostics?.hasAttribute('hidden')).toBe(false);
     const rows = [...(diagnostics?.querySelectorAll('dt') ?? [])].map((dt) => `${dt.textContent}=${dt.nextElementSibling?.textContent ?? ''}`);
     expect(rows).toContain('Entrada=HDMI 2');
-    expect(rows).toContain('TV informa=HDMI 1');
+    expect(rows).toContain('TV informa=HDMI 2');
   });
 
-  it.fails('BUG: the TV should end on the input the OSD shows', async () => {
+  it('the TV ends on the input the OSD shows', async () => {
     const r = await scenario();
     expect(`HDMI:${String(r.tv.active?.number)}`).toBe(r.h.state().current);
   });
 
-  it.fails('BUG: the OSD status line should not claim HDMI 2 while the TV reports HDMI 1', async () => {
-    const r = await scenario();
+  it('the OSD status line never claims HDMI 2 while the TV reports HDMI 1', async () => {
+    // Was tied to the scenario above, where the TV now ends on HDMI 2. Here the TV moves to
+    // HDMI 1 behind the app's back (nothing to re-apply), which is what the rule is about.
+    const r = rig();
+    void r.h.controller.start();
+    await settle();
+    void r.h.controller.selectInput('HDMI:2');
+    await advance(signalGraceMs + 100);
+    expect(title(r)).toBe('HDMI 2 · señal presente');
+    r.model.handle('back');
+    expect(r.model.snapshot().view).toBe('hidden');
+
+    r.tv.active = r.tv.connected[0] ?? null;
+    await advance(pollIntervalMs);
+    // One read: no pop-up yet, but the status line already stops claiming HDMI 2.
+    expect(r.model.snapshot().view).toBe('hidden');
     expect(title(r)).not.toContain('HDMI 2');
+    await advance(pollIntervalMs);
+    // Two reads: a visible warning, and the input is not changed.
+    expect(r.model.snapshot().view).toBe('status');
+    expect(title(r)).toBe('La TV informa HDMI 1, no la entrada elegida');
+    expect(statusText(r.h.state(), r.model.snapshot()).tone).toBe('warn');
+    expect(r.tv.callsTo('setSource')).toHaveLength(2);
+    expect(r.tv.active?.number).toBe(1);
+  });
+});
+
+describe('native viewer through the real adapter', () => {
+  it('opened during a change, its setSource waits for the change\'s one: never two live at once', async () => {
+    const r = rig();
+    void r.h.controller.start();
+    await settle();
+    r.tv.reply('setSource', { kind: 'success', afterMs: 2000 });
+    void r.h.controller.selectInput('HDMI:2');
+    await advance(500);
+    void r.h.controller.openNativeViewer();
+    await advance(5000);
+    expect(r.tv.maxSetSourceInFlight).toBe(1);
+    expect(r.tv.launched).toEqual(['org.tizen.tv-viewer']);
+    const [select, viewerSelect] = r.tv.callsTo('setSource').slice(-2);
+    expect(viewerSelect?.args[0]).toBe(r.tv.connected[1]);
+    expect(viewerSelect?.at).toBeGreaterThanOrEqual((select?.at ?? 0) + 2000);
   });
 });
 

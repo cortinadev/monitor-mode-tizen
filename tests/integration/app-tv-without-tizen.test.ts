@@ -32,13 +32,20 @@ describe('main.ts on a TV without the tizen global (tests run in order)', { shuf
     expect(appRoot().querySelector('.osd')?.getAttribute('data-tone')).toBe('error');
   });
 
-  it('the remote still works: Back hides the error and a second Back opens the exit dialog on Seguir', async () => {
+  it('the remote still works: Back hides the error and a second Back opens a dialog that says to use Home', async () => {
     press({ keyCode: 10009, key: 'XF86Back' });
     await vi.advanceTimersByTimeAsync(10);
     expect(visiblePanels()).toEqual([]);
     press({ keyCode: 10009, key: 'XF86Back' });
     await vi.advanceTimersByTimeAsync(10);
     expect(visiblePanels()).toEqual(['.dialog']);
+    expect(focusedRow('.dialog')).toBe('Seguir');
+    // Without a platform "Abrir TV nativa" and "Salir" would do nothing: they are not offered.
+    const rows = [...panel('.dialog').querySelectorAll('.osd-name')].map((row) => row.textContent);
+    expect(rows).toEqual(['Seguir']);
+    expect(panel('.dialog').textContent).toContain('pulsa el botón Home');
+    press({ keyCode: 40, key: 'ArrowDown' });
+    await vi.advanceTimersByTimeAsync(10);
     expect(focusedRow('.dialog')).toBe('Seguir');
   });
 

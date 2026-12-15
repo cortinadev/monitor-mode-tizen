@@ -79,7 +79,8 @@ function boot(): void {
           openNativeViewer: () => { void controller.openNativeViewer(); },
           exit: () => { controller.exit(); },
         };
-  const model = new OsdModel(host);
+  // Without a platform the exit dialog offers no action that would do nothing: it says to use Home.
+  const model = new OsdModel(host, { canLeave: controller !== null });
   const view = new OsdView(root, {
     version: __APP_VERSION__,
     builtAt: __BUILD_TIME__,

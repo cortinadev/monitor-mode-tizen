@@ -5,23 +5,42 @@
  */
 import { PlatformError, type SourceId, type VideoInfo } from './contracts';
 
+/** How a call that already timed out finally ended. */
+export type LateOutcome = { ok: true } | { ok: false; error: unknown };
+
 /**
  * Rejects with PlatformError `timeout` when `promise` has not settled after `ms`. The platform
- * call itself cannot be cancelled: a late result is simply dropped by whoever awaited this.
+ * call itself cannot be cancelled: when it settles after the timeout, its outcome is passed to
+ * `onLate` (if given) instead of being lost, so the caller can react to a late screen change.
  */
-export function withTimeout<T>(promise: Promise<T>, ms: number, operation: string): Promise<T> {
+export function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  operation: string,
+  onLate?: (outcome: LateOutcome) => void,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       reject(
         new PlatformError('timeout', operation, `Sin respuesta tras ${String(ms / 1000)} s`, null),
       );
     }, ms);
     promise.then(
       (value) => {
+        if (timedOut) {
+          onLate?.({ ok: true });
+          return;
+        }
         clearTimeout(timer);
         resolve(value);
       },
       (error: unknown) => {
+        if (timedOut) {
+          onLate?.({ ok: false, error });
+          return;
+        }
         clearTimeout(timer);
         reject(error instanceof Error ? error : new Error(String(error)));
       },

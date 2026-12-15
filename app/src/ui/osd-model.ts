@@ -21,6 +21,8 @@ export type SelectorItem = { kind: 'input'; id: SourceId } | { kind: 'diagnostic
 
 export const DIALOG_OPTIONS = ['continue', 'native', 'exit'] as const;
 export type DialogOption = (typeof DIALOG_OPTIONS)[number];
+/** Without a platform the app cannot open the native TV or close itself: only "continue". */
+const STAY_OPTIONS: readonly DialogOption[] = ['continue'];
 
 export interface OsdSnapshot {
   readonly view: OsdView;
@@ -29,6 +31,13 @@ export interface OsdSnapshot {
   readonly focus: number;
   readonly dialogOpen: boolean;
   readonly dialogFocus: DialogOption;
+  /** Options the dialog offers, in order. */
+  readonly dialogOptions: readonly DialogOption[];
+  /**
+   * False when the app has no platform (a TV without `tizen`): the dialog offers no action that
+   * would do nothing and tells the user to leave with Home instead.
+   */
+  readonly canLeave: boolean;
   readonly diagnosticsPinned: boolean;
   /** Failure outside input changes (native viewer, exit, discovery), shown until dismissed. */
   readonly errorNotice: PlatformError | null;
@@ -44,6 +53,8 @@ export interface OsdHost {
 
 export interface OsdOptions {
   autoHideMs?: number;
+  /** Whether the host can open the native TV and exit (default true). */
+  canLeave?: boolean;
 }
 
 const DIAGNOSTICS_KEY = 'diagnostics';
@@ -55,6 +66,8 @@ function itemKey(item: SelectorItem): string {
 export class OsdModel {
   private readonly host: OsdHost;
   private readonly autoHideMs: number;
+  private readonly canLeave: boolean;
+  private readonly dialogOptions: readonly DialogOption[];
   private readonly listeners = new Set<() => void>();
   private source: ControllerState | null = null;
   private view: OsdView = 'status';
@@ -70,6 +83,8 @@ export class OsdModel {
   constructor(host: OsdHost, options: OsdOptions = {}) {
     this.host = host;
     this.autoHideMs = options.autoHideMs ?? 5000;
+    this.canLeave = options.canLeave ?? true;
+    this.dialogOptions = this.canLeave ? DIALOG_OPTIONS : STAY_OPTIONS;
   }
 
   snapshot(): OsdSnapshot {
@@ -80,6 +95,8 @@ export class OsdModel {
       focus: Math.max(index, 0),
       dialogOpen: this.dialogOpen,
       dialogFocus: this.dialogFocus,
+      dialogOptions: this.dialogOptions,
+      canLeave: this.canLeave,
       diagnosticsPinned: this.diagnosticsPinned,
       errorNotice: this.errorNotice,
     };
@@ -134,6 +151,10 @@ export class OsdModel {
         if (this.view === 'hidden') this.view = 'status';
         break;
       }
+      case 'input-mismatch':
+        // The status line says which HDMI the TV reports; it hides itself like a signal notice.
+        if (this.view === 'hidden') this.view = 'status';
+        break;
       case 'error':
         this.errorNotice = notice.error;
         if (this.view === 'hidden') this.view = 'status';
@@ -220,12 +241,13 @@ export class OsdModel {
   }
 
   private handleDialog(action: RemoteAction): void {
-    const index = DIALOG_OPTIONS.indexOf(this.dialogFocus);
+    const options = this.dialogOptions;
+    const index = options.indexOf(this.dialogFocus);
     switch (action) {
       case 'up':
       case 'down': {
-        const next = Math.min(Math.max(index + (action === 'up' ? -1 : 1), 0), DIALOG_OPTIONS.length - 1);
-        this.dialogFocus = DIALOG_OPTIONS[next] ?? 'continue';
+        const next = Math.min(Math.max(index + (action === 'up' ? -1 : 1), 0), options.length - 1);
+        this.dialogFocus = options[next] ?? 'continue';
         break;
       }
       case 'back':

@@ -11,7 +11,7 @@ import { DESKTOP_USER_AGENT } from '../fixtures/fake-tv';
 import { advance, createHarness, MemoryStore, noticeKinds, type Harness } from '../fixtures/harness';
 import type { MonitorPlatform } from '../../app/src/platform/contracts';
 
-const { callTimeoutMs, signalGraceMs } = DEFAULT_TIMING;
+const { callTimeoutMs, signalGraceMs, pollIntervalMs } = DEFAULT_TIMING;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -78,11 +78,13 @@ describe('browser mock scenarios', () => {
     expect(noticeKinds(h.notices).slice(-1)).toEqual(['switched:HDMI:2:show-then-source']);
   });
 
-  it('timeout: the change fails after both orders time out, with the selector on the input', async () => {
+  it('timeout: the change fails at the first timeout, with the selector on the input', async () => {
+    // Was "after both orders time out" (16 s): a timeout no longer tries the reverse order.
     const { h, model } = boot(['timeout']);
-    await advance(2 * callTimeoutMs + 1000);
+    await advance(callTimeoutMs + 1000);
     expect(h.state().phase).toBe('error');
     expect(h.state().error?.code).toBe('timeout');
+    expect(noticeKinds(h.notices)).toEqual(['switch-started:HDMI:1:startup', 'switch-failed:HDMI:1:timeout']);
     expect(model.snapshot().view).toBe('selector');
     expect(title(h, model)).toBe('No se pudo mostrar HDMI 1');
     await advance(60_000);
@@ -115,6 +117,9 @@ describe('browser mock scenarios', () => {
   it('no-signal: absent is notified, the OSD shows it, and the input does not change', async () => {
     const { h, model } = boot(['no-signal']);
     await advance(signalGraceMs + 2000);
+    // Debounce (B4): the first read alone is not shown yet.
+    expect(title(h, model)).toBe('HDMI 1 · comprobando señal…');
+    await advance(pollIntervalMs);
     expect(h.state()).toMatchObject({ signal: 'absent', current: 'HDMI:1', phase: 'active' });
     expect(title(h, model)).toBe('HDMI 1 · sin señal');
     await advance(30_000);

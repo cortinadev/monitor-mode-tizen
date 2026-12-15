@@ -67,6 +67,35 @@ describe('withTimeout', () => {
     await expect(withTimeout(Promise.reject('bare'), 1000, 'op')).rejects.toThrow('bare');
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('passes the outcome of a call that settles after the timeout to onLate, and only then', async () => {
+    const outcomes: unknown[] = [];
+    const onLate = (outcome: unknown): void => {
+      outcomes.push(outcome);
+    };
+    let succeed: () => void = () => undefined;
+    const slow = withTimeout(new Promise<void>((resolve) => { succeed = resolve; }), 1000, 'op', onLate);
+    const timedOut = slow.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await timedOut).toMatchObject({ code: 'timeout' });
+    expect(outcomes).toEqual([]);
+    succeed();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcomes).toEqual([{ ok: true }]);
+
+    let fail: (error: Error) => void = () => undefined;
+    const failing = withTimeout(new Promise<void>((_resolve, rejectPromise) => { fail = rejectPromise; }), 1000, 'op', onLate);
+    void failing.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(1000);
+    const late = new Error('late');
+    fail(late);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcomes).toEqual([{ ok: true }, { ok: false, error: late }]);
+
+    // In time: onLate is never called.
+    await expect(withTimeout(Promise.resolve(1), 1000, 'op', onLate)).resolves.toBe(1);
+    expect(outcomes).toHaveLength(2);
+  });
 });
 
 describe('parseSourceId', () => {

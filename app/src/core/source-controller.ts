@@ -3,13 +3,17 @@
  *
  * - Every platform call goes through `call()`: synchronous throws, the timeout and error
  *   normalisation are handled in one place for both adapters.
- * - Input changes are serialised. Each request gets an operation id; when several arrive, the
- *   latest wins and results of older ones are dropped (`Superseded`).
- * - A change is setSource then show (ADR 0002). If that fails, the reverse order is tried once
- *   and the order that worked is remembered for the session.
- * - Signal is polled only while the app is visible, starting after a grace period, plus the
- *   resolution listener. `unknown` is never treated as `absent`, and losing the signal never
- *   changes the input.
+ * - Everything that touches the screen (input changes, the native viewer, follow-ups of late
+ *   calls) runs one at a time on `chain`. Each request gets an operation id; the latest wins and
+ *   older ones stop at their next step (`Superseded`).
+ * - A change is setSource then show (ADR 0002). If the TV rejects a call, the reverse order is
+ *   tried once and the order that worked is remembered for the session.
+ * - A timeout is not a rejection: the TV may still complete the call. The change fails at once,
+ *   without trying the reverse order, and the call stays watched (`onLateCall`), because a late
+ *   setSource can switch the picture after the app gave up on it.
+ * - Signal and the TV's active input are polled while the app is visible, after a grace period,
+ *   plus the resolution listener. `unknown` is never treated as `absent`, `absent` is debounced,
+ *   and neither a lost signal nor a mismatch with what the TV reports ever changes the input.
  *
  * Timers are the global ones, so tests can drive everything with fake timers.
  */
@@ -23,14 +27,17 @@ import {
   type VideoInfo,
 } from '../platform/contracts';
 import type { MonitorPlatform, WindowRect } from '../platform/contracts';
-import { describeError, inputLabel, withTimeout } from '../platform/normalize';
+import { describeError, inputLabel, withTimeout, type LateOutcome } from '../platform/normalize';
+import { InputMismatch } from './input-mismatch';
 import { Poller } from './poller';
 import type { Settings } from './settings';
+import { SignalDebounce, type SignalReading } from './signal-debounce';
 
 export type CallOrder = 'source-then-show' | 'show-then-source';
 /** `idle`: nothing selected (no input connected). `error`: the last discovery or change failed. */
 export type Phase = 'starting' | 'switching' | 'active' | 'idle' | 'error';
-export type SwitchReason = 'startup' | 'user' | 'resume';
+/** `reconcile`: the shown input applied again after an older setSource completed late. */
+export type SwitchReason = 'startup' | 'user' | 'resume' | 'reconcile';
 export type ScreenSaverState = 'pending' | 'disabled' | 'failed';
 
 export interface ControllerState {
@@ -43,8 +50,16 @@ export interface ControllerState {
   readonly switchReason: SwitchReason | null;
   /** Active source according to `getSource('MAIN')` at the last poll. */
   readonly platformInput: SourceId | null;
+  /**
+   * Another HDMI than `current` that the TV reported in two consecutive polls while `active`.
+   * Only reported: the app never changes input because of it.
+   */
+  readonly inputMismatch: SourceId | null;
+  /** Signal to show: `absent` only once confirmed by the debounce. */
   readonly signal: SignalState;
-  /** True from a successful change until the first signal read (grace period). */
+  /** True while an `absent` read waits for the debounce; `signal` keeps the previous value. */
+  readonly signalConfirming: boolean;
+  /** True from a successful change until the first signal is known (grace period). */
   readonly signalSettling: boolean;
   readonly signalCheckedAt: number | null;
   readonly video: VideoInfo | null;
@@ -65,6 +80,8 @@ export type ControllerNotice =
   | { kind: 'switch-failed'; target: SourceId; error: PlatformError }
   | { kind: 'no-input' }
   | { kind: 'signal'; signal: SignalState; previous: SignalState }
+  /** The TV reports another HDMI than the shown one, in two consecutive polls. */
+  | { kind: 'input-mismatch'; reported: SourceId; expected: SourceId }
   /** A failure outside input changes: discovery, native viewer, exit. */
   | { kind: 'error'; error: PlatformError };
 
@@ -74,12 +91,15 @@ export interface ControllerTiming {
   /** Wait after a change before reading the signal (Padthru uses 1.5 s, ADR 0002). */
   signalGraceMs: number;
   pollIntervalMs: number;
+  /** A lost signal is shown only once it lasts this long, over two reads at least. */
+  signalAbsentDebounceMs: number;
 }
 
 export const DEFAULT_TIMING: ControllerTiming = {
   callTimeoutMs: 8000,
   signalGraceMs: 1500,
   pollIntervalMs: 3000,
+  signalAbsentDebounceMs: 2000,
 };
 
 export const INITIAL_STATE: ControllerState = {
@@ -89,7 +109,9 @@ export const INITIAL_STATE: ControllerState = {
   target: null,
   switchReason: null,
   platformInput: null,
+  inputMismatch: null,
   signal: 'unknown',
+  signalConfirming: false,
   signalSettling: false,
   signalCheckedAt: null,
   video: null,
@@ -142,7 +164,37 @@ const REASON_LABELS: Record<SwitchReason, string> = {
   startup: 'arranque',
   user: 'mando',
   resume: 'vuelta a primer plano',
+  reconcile: 'reaplicación tras un setSource tardío',
 };
+
+/** One requested input change. */
+interface Change {
+  readonly op: number;
+  readonly id: SourceId;
+  readonly reason: SwitchReason;
+  readonly requestedAt: number;
+}
+
+/** The two calls that change the screen. */
+type ScreenCall = 'selectInput' | 'showVideo';
+
+/** A setSource or show() made for a change, kept in case it completes after its timeout. */
+interface ScreenCallRecord extends Change {
+  readonly operation: ScreenCall;
+  readonly order: CallOrder;
+  readonly startedAt: number;
+}
+
+const CALL_LABELS: Record<ScreenCall, string> = { selectInput: 'setSource', showVideo: 'show()' };
+
+function callsFor(order: CallOrder): readonly ScreenCall[] {
+  return order === 'source-then-show' ? ['selectInput', 'showVideo'] : ['showVideo', 'selectInput'];
+}
+
+/** A setSource or show() that ran out of time: it may still complete, so it is not a rejection. */
+function isScreenCallTimeout(error: PlatformError): boolean {
+  return error.code === 'timeout' && (error.operation === 'selectInput' || error.operation === 'showVideo');
+}
 
 export class SourceController {
   private readonly platform: MonitorPlatform;
@@ -150,6 +202,8 @@ export class SourceController {
   private readonly log: EventLog;
   private readonly timing: ControllerTiming;
   private readonly poller: Poller;
+  private readonly signalDebounce: SignalDebounce;
+  private readonly mismatch = new InputMismatch();
   private readonly stateListeners = new Set<(state: ControllerState) => void>();
   private readonly noticeListeners = new Set<(notice: ControllerNotice) => void>();
   /** Last error message per polled operation, to log changes instead of every failure. */
@@ -158,6 +212,13 @@ export class SourceController {
   private opSeq = 0;
   private chain: Promise<void> = Promise.resolve();
   private preferredOrder: CallOrder = 'source-then-show';
+  /**
+   * A timed-out setSource completed after the newest setSource had started, so the TV may show
+   * its input instead of the chosen one. Cleared when another setSource starts.
+   */
+  private lateSourceLanded = false;
+  /** Discovery failed: when polling reads the list again, startup resumes unless the user chose. */
+  private resumeStartupOnRecovery = false;
   private unsubscribeVideo: (() => void) | null = null;
   private videoEventPending = false;
   private started = false;
@@ -174,6 +235,7 @@ export class SourceController {
     this.log = log;
     this.timing = timing;
     this.poller = new Poller((isCurrent) => this.poll(isCurrent), timing.pollIntervalMs);
+    this.signalDebounce = new SignalDebounce(timing.signalAbsentDebounceMs);
   }
 
   getState(): ControllerState {
@@ -212,12 +274,7 @@ export class SourceController {
 
   /** Re-reads the input list, e.g. when the selector opens. Never rejects. */
   async refreshInputs(): Promise<void> {
-    try {
-      this.setInputs(await this.call('listInputs', () => this.platform.listInputs()));
-      this.pollErrors.delete('listInputs');
-    } catch (error) {
-      this.logPollError('listInputs', error);
-    }
+    await this.readInputs();
   }
 
   /** The app was hidden: stop timers and subscriptions; nothing runs in the background. */
@@ -237,20 +294,22 @@ export class SourceController {
     this.log.info('App visible de nuevo: se reconcilia la fuente');
     this.subscribeVideo();
     void this.applyScreenSaver();
-    const target = this.state.current ?? this.state.target;
+    const target = this.intendedInput();
     if (target !== null) void this.requestSwitch(target, 'resume');
     else void this.discover();
   }
 
-  /** Hands the screen to the native TV viewer on the current input. */
-  async openNativeViewer(): Promise<void> {
-    const id = this.state.current ?? undefined;
-    this.log.info(`Abriendo la TV nativa${id === undefined ? '' : ` en ${inputLabel(id)}`}`);
-    try {
-      await this.call('openNativeViewer', () => this.platform.openNativeViewer(id));
-    } catch (error) {
-      this.fail('openNativeViewer', error, 'No se pudo abrir la TV nativa');
-    }
+  /**
+   * Hands the screen to the native TV viewer on the intended input. It is queued like a change:
+   * pending changes are dropped, and its setSource never overlaps one that has not timed out.
+   */
+  openNativeViewer(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    this.opSeq += 1;
+    const op = this.opSeq;
+    const id = this.intendedInput();
+    this.log.info(`Abriendo la TV nativa${id === null ? '' : ` en ${inputLabel(id)}`}`);
+    return this.enqueue('TV nativa', () => this.runNativeViewer(op, id));
   }
 
   exit(): void {
@@ -278,6 +337,7 @@ export class SourceController {
 
   private async discover(): Promise<void> {
     const opAtStart = this.opSeq;
+    this.resumeStartupOnRecovery = false;
     this.update({ phase: 'starting' });
     let inputs: InputSource[];
     try {
@@ -287,13 +347,19 @@ export class SourceController {
       const failure = toPlatformError(error, 'listInputs');
       this.update({ phase: 'error', error: failure, target: null });
       this.fail('listInputs', failure, 'No se pudieron enumerar las entradas');
+      // Polling keeps reading the list; startup resumes when it answers.
+      this.resumeStartupOnRecovery = true;
       this.startPolling(this.timing.pollIntervalMs);
       return;
     }
     // The user chose an input while discovery was running: that choice wins.
     if (this.opSeq !== opAtStart || this.disposed) return;
-    this.setInputs(inputs);
+    await this.startWith(inputs);
+  }
 
+  /** Startup selection: the saved input if it is still connected, else the first connected. */
+  private async startWith(inputs: readonly InputSource[]): Promise<void> {
+    this.setInputs(inputs);
     const last = this.settings.loadLastInput();
     if (last !== null) {
       const known = inputs.find((input) => input.id === last);
@@ -302,7 +368,7 @@ export class SourceController {
     }
     const pick = chooseStartupInput(inputs, last);
     if (pick === null) {
-      this.update({ phase: 'idle', target: null });
+      this.update({ phase: 'idle', target: null, error: null });
       this.log.warn('No hay ninguna entrada HDMI conectada');
       this.emit({ kind: 'no-input' });
       this.startPolling(this.timing.pollIntervalMs);
@@ -311,25 +377,46 @@ export class SourceController {
     await this.requestSwitch(pick, 'startup');
   }
 
+  /** Input the user expects on screen: the one being changed to, else the last one shown. */
+  private intendedInput(): SourceId | null {
+    const { phase, target, current } = this.state;
+    if (phase === 'switching' && target !== null) return target;
+    return current ?? target;
+  }
+
   private requestSwitch(id: SourceId, reason: SwitchReason): Promise<void> {
     if (this.disposed) return Promise.resolve();
+    const change = this.beginSwitch(id, reason);
+    return this.enqueue(`cambio #${String(change.op)}`, () => this.runSwitch(change));
+  }
+
+  /** Makes `id` the latest request and says so; the change itself runs in `runSwitch`. */
+  private beginSwitch(id: SourceId, reason: SwitchReason): Change {
     this.opSeq += 1;
-    const op = this.opSeq;
+    // Any request, the user's included, replaces a startup still waiting for the input list.
+    this.resumeStartupOnRecovery = false;
+    const change: Change = { op: this.opSeq, id, reason, requestedAt: Date.now() };
     this.poller.stop();
     this.update({ phase: 'switching', target: id, switchReason: reason });
-    this.log.info(`Cambio #${String(op)} a ${inputLabel(id)} (${REASON_LABELS[reason]})`);
+    this.log.info(`Cambio #${String(change.op)} a ${inputLabel(id)} (${REASON_LABELS[reason]})`);
     this.emit({ kind: 'switch-started', target: id, reason });
-    // Physical changes never overlap: each waits for the previous one to settle. The chain
-    // never rejects, so one unexpected failure cannot block every later change.
-    this.chain = this.chain
-      .then(() => this.runSwitch(op, id, reason))
-      .catch((error: unknown) => {
-        this.log.error(`Error interno en el cambio #${String(op)}: ${describeError(error)}`);
-      });
+    return change;
+  }
+
+  /**
+   * Runs `task` after everything queued before it. A change therefore waits for the previous
+   * one to end, which takes at most the call timeout per step even if the TV never answers.
+   * The chain never rejects, so one unexpected failure cannot block every later task.
+   */
+  private enqueue(label: string, task: () => Promise<void>): Promise<void> {
+    this.chain = this.chain.then(task).catch((error: unknown) => {
+      this.log.error(`Error interno (${label}): ${describeError(error)}`);
+    });
     return this.chain;
   }
 
-  private async runSwitch(op: number, id: SourceId, reason: SwitchReason): Promise<void> {
+  private async runSwitch(change: Change): Promise<void> {
+    const { op, id, reason } = change;
     if (op !== this.opSeq) {
       this.log.info(`Cambio #${String(op)} descartado: hay uno más reciente`);
       return;
@@ -344,67 +431,43 @@ export class SourceController {
       }
       if (!input.connected) this.log.warn(`${inputLabel(id)} figura como desconectada; se intenta igualmente`);
 
-      const order = await this.applyInput(op, id);
-      this.settings.saveLastInput(id);
-      this.update({
-        phase: 'active',
-        current: id,
-        target: null,
-        switchReason: null,
-        error: null,
-        callOrder: order,
-        signal: 'unknown',
-        signalSettling: true,
-        signalCheckedAt: null,
-        platformInput: null,
-        video: null,
-        rect: null,
-      });
+      const order = await this.applyInput(change);
       this.log.info(`${inputLabel(id)} mostrada con ${orderLabel(order)}`);
-      this.emit({ kind: 'switched', input: id, order });
-      this.startPolling(this.timing.signalGraceMs);
-      void this.readWindowRect(op);
+      this.completeSwitch(change, order);
     } catch (error) {
       if (error instanceof Superseded) {
         this.log.info(`Cambio #${String(op)} interrumpido por uno más reciente`);
         return;
       }
-      const failure = toPlatformError(error, 'selectInput');
-      this.update({ phase: 'error', target: id, error: failure });
-      this.log.error(`No se pudo mostrar ${inputLabel(id)}: ${describeError(failure)}`);
-      this.emit({ kind: 'switch-failed', target: id, error: failure });
-      // Keep watching whatever the TV shows now; the diagnostics panel reports it.
-      this.startPolling(this.timing.signalGraceMs);
+      this.failSwitch(change, toPlatformError(error, 'selectInput'));
     }
   }
 
-  /** setSource with the original source object and show(MAIN, BEHIND), in the order that works. */
-  private async applyInput(op: number, id: SourceId): Promise<CallOrder> {
+  /**
+   * setSource with the original source object and show(MAIN, BEHIND), in the order that works.
+   * A rejection tries the reverse order once. A timeout does not: the call may still complete,
+   * and a second setSource now would race with it.
+   */
+  private async applyInput(change: Change): Promise<CallOrder> {
     const orders: CallOrder[] =
       this.preferredOrder === 'source-then-show'
         ? ['source-then-show', 'show-then-source']
         : ['show-then-source', 'source-then-show'];
-    let failures = 0;
     let lastError: PlatformError | null = null;
     for (const order of orders) {
       try {
-        const steps: [string, () => Promise<void>][] = [
-          ['selectInput', () => this.platform.selectInput(id)],
-          ['showVideo', () => this.platform.showVideo()],
-        ];
-        if (order === 'show-then-source') steps.reverse();
-        for (const [operation, run] of steps) await this.step(op, operation, run);
-        if (failures > 0) {
+        for (const operation of callsFor(order)) await this.screenCall(change, order, operation);
+        if (lastError !== null) {
           this.log.warn(`Funcionó ${orderLabel(order)} tras fallar ${orderLabel(orders[0] ?? order)}`);
         }
-        this.preferredOrder = order;
         return order;
       } catch (error) {
         if (error instanceof Superseded) throw error;
-        lastError = toPlatformError(error, 'selectInput');
-        failures += 1;
+        const failure = toPlatformError(error, 'selectInput');
+        if (isScreenCallTimeout(failure)) throw failure;
+        lastError = failure;
         // Each order's own error stays in the event log; the thrown error carries the last one.
-        this.log.warn(`Falló el orden ${orderLabel(order)}: ${describeError(lastError)}`);
+        this.log.warn(`Falló el orden ${orderLabel(order)}: ${describeError(failure)}`);
       }
     }
     const last = lastError ?? new PlatformError('unknown', 'selectInput', 'Fallo sin detalle');
@@ -416,12 +479,65 @@ export class SourceController {
     );
   }
 
-  /** A platform call inside change `op`; throws Superseded once a newer change exists. */
-  private async step<T>(op: number, operation: string, run: () => Promise<T>): Promise<T> {
+  /** One setSource or show() of a change. If it times out, `onLateCall` gets its late outcome. */
+  private async screenCall(change: Change, order: CallOrder, operation: ScreenCall): Promise<void> {
+    if (change.op !== this.opSeq) throw new Superseded();
+    const record: ScreenCallRecord = { ...change, operation, order, startedAt: Date.now() };
+    // From here on this setSource decides the input, even over a late one that landed earlier.
+    if (operation === 'selectInput') this.lateSourceLanded = false;
+    const run =
+      operation === 'selectInput' ? () => this.platform.selectInput(change.id) : () => this.platform.showVideo();
+    await this.step(change.op, operation, run, (outcome) => {
+      this.onLateCall(record, outcome);
+    });
+  }
+
+  private completeSwitch(change: Change, order: CallOrder): void {
+    this.preferredOrder = order;
+    this.settings.saveLastInput(change.id);
+    this.signalDebounce.reset();
+    this.mismatch.reset();
+    this.update({
+      phase: 'active',
+      current: change.id,
+      target: null,
+      switchReason: null,
+      error: null,
+      callOrder: order,
+      signal: 'unknown',
+      signalConfirming: false,
+      signalSettling: true,
+      signalCheckedAt: null,
+      platformInput: null,
+      inputMismatch: null,
+      video: null,
+      rect: null,
+    });
+    this.emit({ kind: 'switched', input: change.id, order });
+    this.startPolling(this.timing.signalGraceMs);
+    void this.readWindowRect(change.op);
+  }
+
+  private failSwitch(change: Change, failure: PlatformError): void {
+    this.update({ phase: 'error', target: change.id, error: failure });
+    const watched = isScreenCallTimeout(failure) ? '. La llamada sigue vigilada por si la TV la completa tarde' : '';
+    this.log.error(`No se pudo mostrar ${inputLabel(change.id)}: ${describeError(failure)}${watched}`);
+    this.emit({ kind: 'switch-failed', target: change.id, error: failure });
+    // Keep watching whatever the TV shows now; the diagnostics panel reports it.
+    this.startPolling(this.timing.signalGraceMs);
+  }
+
+  /** A platform call inside change `op`; throws Superseded once a newer request exists. */
+  private async step<T>(
+    op: number,
+    operation: string,
+    run: () => Promise<T>,
+    onLate?: (outcome: LateOutcome) => void,
+  ): Promise<T> {
     if (op !== this.opSeq) throw new Superseded();
     let result: T;
     try {
-      result = await this.call(operation, run);
+      result = await this.call(operation, run, onLate);
     } catch (error) {
       if (op !== this.opSeq) throw new Superseded();
       throw error;
@@ -431,16 +547,36 @@ export class SourceController {
   }
 
   /** Every platform call: synchronous throws, timeout and normalisation. */
-  private call<T>(operation: string, run: () => Promise<T>): Promise<T> {
+  private call<T>(operation: string, run: () => Promise<T>, onLate?: (outcome: LateOutcome) => void): Promise<T> {
     let promise: Promise<T>;
     try {
       promise = run();
     } catch (error) {
       return Promise.reject(toPlatformError(error, operation));
     }
-    return withTimeout(promise, this.timing.callTimeoutMs, operation).catch((error: unknown) => {
+    return withTimeout(promise, this.timing.callTimeoutMs, operation, onLate).catch((error: unknown) => {
       throw toPlatformError(error, operation);
     });
+  }
+
+  private async runNativeViewer(op: number, id: SourceId | null): Promise<void> {
+    if (op !== this.opSeq) {
+      this.log.info('Apertura de la TV nativa descartada: hay una petición más reciente');
+      return;
+    }
+    let opened = false;
+    try {
+      await this.call('openNativeViewer', () => this.platform.openNativeViewer(id ?? undefined));
+      opened = true;
+    } catch (error) {
+      this.fail('openNativeViewer', error, 'No se pudo abrir la TV nativa');
+    }
+    // A change this request interrupted has not finished. After a launch the app goes to the
+    // background and resume() restores it; if the launch failed the app stays, so finish it now.
+    const { phase, target, switchReason, suspended } = this.state;
+    if (!opened && op === this.opSeq && !suspended && phase === 'switching' && target !== null) {
+      void this.requestSwitch(target, switchReason ?? 'user');
+    }
   }
 
   private async logPlatformInput(op: number): Promise<void> {
@@ -466,6 +602,84 @@ export class SourceController {
     }
   }
 
+  // --- calls that completed after their timeout ----------------------------------------------
+
+  /**
+   * A setSource or show() that had timed out has completed. The TV may have changed the picture
+   * after the app gave up, so:
+   * a) if its change is still the latest request, finish that change (`finishLateChange`);
+   * b) if a newer request exists and this was a setSource that worked, apply the newer input
+   *    once more when nothing else is running (`reapplyAfterLateSource`). A re-application never
+   *    triggers another one, so there is no loop; a remaining mismatch is reported by polling.
+   * A late failure changes nothing.
+   */
+  private onLateCall(call: ScreenCallRecord, outcome: LateOutcome): void {
+    if (this.disposed) return;
+    const name = `${CALL_LABELS[call.operation]} de ${inputLabel(call.id)} (cambio #${String(call.op)})`;
+    const took = formatSeconds(Date.now() - call.startedAt);
+    if (!outcome.ok) {
+      const error = describeError(toPlatformError(outcome.error, call.operation));
+      this.log.warn(`${name} respondió tras ${took}, fuera de plazo, con error: ${error}`);
+      return;
+    }
+    this.log.warn(`${name} terminó bien tras ${took}, fuera de plazo`);
+    if (call.op === this.opSeq) {
+      void this.enqueue(`cambio #${String(call.op)}`, () => this.finishLateChange(call));
+      return;
+    }
+    // show() does not choose the input: a late one cannot leave the TV on another HDMI.
+    if (call.operation !== 'selectInput') return;
+    if (call.reason === 'reconcile') {
+      this.log.warn(`No se reaplica otra vez: ${name} ya era una reaplicación`);
+      return;
+    }
+    this.lateSourceLanded = true;
+    void this.enqueue('reaplicación', () => this.reapplyAfterLateSource(call));
+  }
+
+  /** Case a): the change that timed out is still the latest request, and its call succeeded. */
+  private async finishLateChange(call: ScreenCallRecord): Promise<void> {
+    // Something newer was asked for, or the app is hidden (resume() applies the input then).
+    if (call.op !== this.opSeq || this.state.suspended) return;
+    const calls = callsFor(call.order);
+    try {
+      for (const operation of calls.slice(calls.indexOf(call.operation) + 1)) {
+        await this.screenCall(call, call.order, operation);
+      }
+      const reported = await this.step(call.op, 'getActiveInput', () => this.platform.getActiveInput());
+      if (reported !== call.id) {
+        const shown = reported === null ? 'ninguna HDMI' : inputLabel(reported);
+        this.log.warn(`El cambio a ${inputLabel(call.id)} no se confirma: la TV informa ${shown}`);
+        return;
+      }
+    } catch (error) {
+      if (error instanceof Superseded) return;
+      this.log.warn(`No se pudo completar el cambio a ${inputLabel(call.id)}: ${describeError(toPlatformError(error, 'selectInput'))}`);
+      return;
+    }
+    const total = formatSeconds(Date.now() - call.requestedAt);
+    this.log.info(`${inputLabel(call.id)} mostrada con ${orderLabel(call.order)}, confirmada con getSource; el cambio tardó ${total}`);
+    this.completeSwitch(call, call.order);
+  }
+
+  /** Case b): an older request's setSource completed late, maybe over the input shown now. */
+  private async reapplyAfterLateSource(late: ScreenCallRecord): Promise<void> {
+    // A setSource that started after the late one landed decides what is on screen.
+    if (!this.lateSourceLanded) return;
+    this.lateSourceLanded = false;
+    const { phase, current, suspended } = this.state;
+    // Hidden: resume() applies the intended input. Starting or switching: a newer change is
+    // queued after this task and will apply its own input.
+    if (suspended || this.disposed || phase === 'starting' || phase === 'switching') return;
+    if (phase !== 'active' || current === null) {
+      this.log.warn(`No se reaplica ninguna entrada tras el setSource tardío de ${inputLabel(late.id)}: el último cambio no terminó bien`);
+      return;
+    }
+    if (current === late.id) return;
+    this.log.warn(`El setSource tardío de ${inputLabel(late.id)} pudo cambiar la imagen: se reaplica ${inputLabel(current)} una vez`);
+    await this.runSwitch(this.beginSwitch(current, 'reconcile'));
+  }
+
   // --- signal and video ----------------------------------------------------------------------
 
   private startPolling(firstDelayMs: number): void {
@@ -476,11 +690,51 @@ export class SourceController {
   private async poll(isCurrent: () => boolean): Promise<void> {
     const { phase, current, suspended } = this.state;
     if (suspended || phase === 'switching' || phase === 'starting') return;
-    if (current === null) {
-      // Nothing shown yet: keep the list fresh so the selector reflects a newly connected cable.
-      await this.refreshInputs();
+    if (current === null) await this.pollWithoutInput(isCurrent);
+    else await this.pollShownInput(current, isCurrent);
+  }
+
+  /**
+   * Nothing shown yet (no input connected, or every change failed). Keeps the list fresh so the
+   * selector offers a newly connected cable, resumes a startup whose discovery failed, and after
+   * a failure keeps reading what the TV shows, for the diagnostics panel.
+   */
+  private async pollWithoutInput(isCurrent: () => boolean): Promise<void> {
+    const inputs = await this.readInputs();
+    if (!isCurrent() || this.disposed) return;
+    if (inputs !== null && this.resumeStartupOnRecovery) {
+      this.resumeStartupOnRecovery = false;
+      this.log.info('La lista de entradas responde de nuevo: se retoma el arranque');
+      void this.startWith(inputs);
       return;
     }
+    if (this.state.phase !== 'error') return;
+
+    const [signal, platformInput] = await Promise.allSettled([
+      this.call('getSignal', () => this.platform.getSignal()),
+      this.call('getActiveInput', () => this.platform.getActiveInput()),
+    ]);
+    // dispose() and every request stop the poller, which makes isCurrent() false.
+    if (!isCurrent()) return;
+    const previous = this.state;
+    const now = Date.now();
+    const reading = this.signalDebounce.read(this.pollResult('getSignal', signal, 'unknown'), now);
+    const reported = this.pollResult('getActiveInput', platformInput, previous.platformInput);
+    this.update({
+      platformInput: reported,
+      signal: reading.signal,
+      signalConfirming: reading.confirming,
+      signalCheckedAt: now,
+    });
+    if (platformInput.status === 'fulfilled' && (reported !== previous.platformInput || previous.signalCheckedAt === null)) {
+      this.log.info(`Sin entrada mostrada, la TV informa como fuente: ${reported === null ? 'ninguna HDMI' : inputLabel(reported)}`);
+    }
+    if (reading.signal !== previous.signal) {
+      this.log.info(`Señal según la TV: ${signalLabel(previous.signal)} → ${signalLabel(reading.signal)}`);
+    }
+  }
+
+  private async pollShownInput(current: SourceId, isCurrent: () => boolean): Promise<void> {
     const fromListener = this.videoEventPending;
     this.videoEventPending = false;
     const [signal, platformInput, video] = await Promise.allSettled([
@@ -491,37 +745,78 @@ export class SourceController {
     if (!isCurrent() || this.disposed) return;
 
     const previous = this.state;
-    const nextSignal = this.pollResult('getSignal', signal, 'unknown');
-    const nextInput = this.pollResult('getActiveInput', platformInput, previous.platformInput);
+    const now = Date.now();
+    const reading = this.signalDebounce.read(this.pollResult('getSignal', signal, 'unknown'), now);
+    const reported = this.pollResult('getActiveInput', platformInput, previous.platformInput);
     const nextVideo = this.pollResult('getVideoInfo', video, null);
+    // A failed read says nothing about a mismatch, so the previous verdict stays.
+    let mismatch = previous.inputMismatch;
+    if (previous.phase !== 'active') {
+      this.mismatch.reset();
+      mismatch = null;
+    } else if (platformInput.status === 'fulfilled') {
+      mismatch = this.mismatch.read(reported, current);
+    }
+    // After a change the first `absent` read keeps "checking" until the debounce decides.
+    const settling = previous.signalSettling && reading.confirming;
     this.update({
-      signal: nextSignal,
-      signalSettling: false,
-      signalCheckedAt: Date.now(),
-      platformInput: nextInput,
+      signal: reading.signal,
+      signalConfirming: reading.confirming,
+      signalSettling: settling,
+      signalCheckedAt: now,
+      platformInput: reported,
+      inputMismatch: mismatch,
       video: nextVideo,
     });
 
-    const name = inputLabel(current);
-    if (previous.signalSettling) {
-      this.log.info(`Señal de ${name} tras el cambio: ${signalLabel(nextSignal)}`);
-    } else if (nextSignal !== previous.signal) {
-      this.log.info(`Señal de ${name}: ${signalLabel(previous.signal)} → ${signalLabel(nextSignal)}`);
-    }
-    const changed = !previous.signalSettling && nextSignal !== previous.signal;
-    if (changed || (previous.signalSettling && nextSignal === 'absent')) {
-      this.emit({ kind: 'signal', signal: nextSignal, previous: previous.signal });
-    }
-
-    // Warn once per change of what the TV reports (the first read after a change always counts).
-    const reportedChanged = previous.signalSettling || nextInput !== previous.platformInput;
-    if (platformInput.status === 'fulfilled' && nextInput !== current && reportedChanged) {
-      const reported = nextInput === null ? 'ninguna HDMI' : inputLabel(nextInput);
-      this.log.warn(`La TV informa como fuente activa ${reported}; la app eligió ${name}`);
-    }
+    this.reportSignal(current, previous, reading, settling);
+    this.reportInput(current, previous, platformInput.status === 'fulfilled', reported, mismatch);
     if (video.status === 'fulfilled' && !sameVideo(nextVideo, previous.video)) {
       const origin = fromListener ? 'evento de resolución' : 'sondeo';
       this.log.info(`Vídeo: ${describeVideo(nextVideo)} (${origin})`);
+    }
+  }
+
+  /** Logs raw reads at once and notifies only the signal that is shown. */
+  private reportSignal(current: SourceId, previous: ControllerState, reading: SignalReading, settling: boolean): void {
+    const name = inputLabel(current);
+    if (reading.confirming && !previous.signalConfirming) {
+      const delay = formatSeconds(this.timing.signalAbsentDebounceMs);
+      this.log.info(`Señal de ${name}: lectura «ausente»; se mostrará si sigue así ${delay} y otra lectura`);
+    } else if (!reading.confirming && previous.signalConfirming && reading.signal !== 'absent') {
+      this.log.info(`Señal de ${name}: lectura «${signalLabel(reading.signal)}»; la ausencia no se confirma`);
+    }
+    if (settling) return;
+    if (previous.signalSettling) {
+      this.log.info(`Señal de ${name} tras el cambio: ${signalLabel(reading.signal)}`);
+      if (reading.signal === 'absent') this.emit({ kind: 'signal', signal: 'absent', previous: previous.signal });
+    } else if (reading.signal !== previous.signal) {
+      this.log.info(`Señal de ${name}: ${signalLabel(previous.signal)} → ${signalLabel(reading.signal)}`);
+      this.emit({ kind: 'signal', signal: reading.signal, previous: previous.signal });
+    }
+  }
+
+  /** What the TV reports as its source: logged when it changes, shown when it stays different. */
+  private reportInput(
+    current: SourceId,
+    previous: ControllerState,
+    read: boolean,
+    reported: SourceId | null,
+    mismatch: SourceId | null,
+  ): void {
+    const name = inputLabel(current);
+    // The first read after a change always counts.
+    const reportedChanged = previous.signalCheckedAt === null || reported !== previous.platformInput;
+    if (read && reported !== current && reportedChanged) {
+      const shown = reported === null ? 'ninguna HDMI' : inputLabel(reported);
+      this.log.warn(`La TV informa como fuente activa ${shown}; la app eligió ${name}`);
+    }
+    if (mismatch === previous.inputMismatch) return;
+    if (mismatch !== null) {
+      this.log.warn(`La TV sigue informando ${inputLabel(mismatch)} en lugar de ${name}: se avisa en pantalla; la app no cambia de entrada sola`);
+      this.emit({ kind: 'input-mismatch', reported: mismatch, expected: current });
+    } else if (previous.inputMismatch !== null) {
+      this.log.info(`La TV ya no informa ${inputLabel(previous.inputMismatch)} en lugar de ${name}`);
     }
   }
 
@@ -533,6 +828,19 @@ export class SourceController {
     }
     this.logPollError(operation, result.reason);
     return fallback;
+  }
+
+  /** Reads the input list into the state. Returns null on failure, which is logged. */
+  private async readInputs(): Promise<InputSource[] | null> {
+    try {
+      const inputs = await this.call('listInputs', () => this.platform.listInputs());
+      this.pollErrors.delete('listInputs');
+      this.setInputs(inputs);
+      return inputs;
+    } catch (error) {
+      this.logPollError('listInputs', error);
+      return null;
+    }
   }
 
   private logPollError(operation: string, error: unknown): void {
@@ -653,4 +961,9 @@ export function describeVideo(video: VideoInfo | null): string {
 /** Up to two decimals with a decimal comma: 59.94 -> `59,94`, 165 -> `165`. */
 export function formatHz(hz: number): string {
   return String(Math.round(hz * 100) / 100).replace('.', ',');
+}
+
+/** Milliseconds as seconds with one decimal at most: 9050 -> `9,1 s`. */
+function formatSeconds(ms: number): string {
+  return `${String(Math.round(ms / 100) / 10).replace('.', ',')} s`;
 }
