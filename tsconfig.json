@@ -1,0 +1,9 @@
+{
+  // Solution file: `npm run typecheck` runs `tsc -b` over the three projects.
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.test.json" },
+    { "path": "./tsconfig.node.json" }
+  ]
+}
