@@ -28,20 +28,30 @@
 
   <!-- tizen.tvwindow: show the HDMI source in the MAIN window behind the HTML layer. -->
   <tizen:privilege name="http://tizen.org/privilege/tv.window"/>
-  <!-- tizen.tvinputdevice: register remote keys beyond the default navigation keys. -->
-  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+  <!--
+    No tv.inputdevice: the app registers no keys. Arrows, Enter and Back reach the page without
+    registration (docs/api-research.md, section 5), and Home, Power and Source stay with the TV.
+  -->
   <!--
     tizen.application.launch: hand the screen over to org.tizen.tv-viewer (native TV).
     Exact name taken from community TV web apps that call launch(); Samsung's Application
     API page did not show the privilege for launch() when checked. Confirm on the TV.
   -->
   <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
+  <!--
+    webapis.productinfo: model and firmware in the diagnostics panel, so hardware results are
+    recorded with the exact unit (docs/product.md, section 7). Public level. It adds no script:
+    $WEBAPIS/webapis/webapis.js is already loaded for the AppCommon screensaver call, which
+    Samsung documents without a privilege. If the TV refuses it, model and firmware show as
+    unavailable and the rest of the app is unaffected.
+  -->
+  <tizen:privilege name="http://developer.samsung.com/privilege/productinfo"/>
 
   <!--
     Offline by design: no `internet` privilege and no <access> element, so the W3C access
     policy (WARP) denies all network requests.
-    background-support="disable": the app is suspended when hidden; P0-03 reconciles state
-    on visibilitychange instead of running in the background.
+    background-support="disable": the app is suspended when hidden; it stops its timers and
+    reconciles source, signal and subscriptions on visibilitychange instead.
   -->
   <tizen:setting screen-orientation="landscape" context-menu="disable"
                  background-support="disable" encryption="disable"

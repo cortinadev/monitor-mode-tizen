@@ -1,9 +1,17 @@
 <!doctype html>
-<html lang="en">
+<html lang="es">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Monitor Mode</title>
+    <!--
+      Samsung Product API (AppCommon screensaver, ProductInfo), served by the TV itself from
+      $WEBAPIS: not a CDN, the app stays offline. It must come before the app bundle, which the
+      build appends to <head>. Vite warns that it cannot bundle it; that is expected. In a desktop
+      browser it fails to load and the app uses the mock. scripts/verify-dist.mjs allows exactly
+      this one platform script.
+    -->
+    <script src="$WEBAPIS/webapis/webapis.js"></script>
   </head>
   <body>
     <div id="app"></div>

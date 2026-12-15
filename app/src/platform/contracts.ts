@@ -23,6 +23,14 @@ export interface VideoInfo {
   rawFrequency: number;
 }
 
+/** Rectangles as the platform writes them, e.g. `["0px", "0px", "1920px", "1080px"]`. */
+export interface WindowRect {
+  /** Rectangle passed to the last successful `show()`, or null before the first one. */
+  requested: readonly string[] | null;
+  /** Rectangle the platform reports for the video window. */
+  effective: readonly string[];
+}
+
 /** Fields are null when the platform does not expose them. */
 export interface DeviceInfo {
   tizenVersion: string | null;
@@ -69,11 +77,24 @@ export interface MonitorPlatform {
   getSignal(): Promise<SignalState>;
   getVideoInfo(): Promise<VideoInfo | null>;
   getDeviceInfo(): Promise<DeviceInfo>;
-  /** Returns an unsubscribe function. */
+  /** Effective video rectangle, to check that the picture really fills the screen. */
+  getWindowRect(): Promise<WindowRect>;
+  /** Keeps the TV screensaver from covering the HDMI picture while the app is in use. */
+  disableScreenSaver(): Promise<void>;
+  /** Returns an unsubscribe function. Throws PlatformError synchronously on failure. */
   onVideoChange(cb: () => void): () => void;
   /** Hands the screen to the native TV viewer, selecting `id` first when given. */
   openNativeViewer(id?: SourceId): Promise<void>;
-  /** Closes the app. */
+  /** Closes the app. Throws PlatformError synchronously on failure. */
   exit(): void;
   dispose(): void;
+}
+
+/** Construction options shared by both adapters. */
+export interface PlatformOptions {
+  /**
+   * Non-fatal platform findings (an optional API missing, a fallback taken) that do not fit a
+   * return value but explain what the TV did. Shown in the diagnostics event log.
+   */
+  report?: (message: string) => void;
 }

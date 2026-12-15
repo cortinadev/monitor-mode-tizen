@@ -5,6 +5,8 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
+/** Samsung Product API loader, resolved by the TV web runtime (see app/index.html). */
+const PLATFORM_SCRIPT = '$WEBAPIS/webapis/webapis.js';
 const dist = join(root, 'dist');
 const errors = [];
 
@@ -109,8 +111,17 @@ if (!existsSync(htmlPath)) {
 } else {
   const html = readMarkup(htmlPath);
   const scripts = html.match(/<script\b[^>]*>/gi) ?? [];
-  if (scripts.length !== 1) {
-    fail(`index.html must load exactly one script, found ${String(scripts.length)}`);
+  // Samsung's Product API is served by the TV itself from $WEBAPIS (not the network), so it is
+  // the one script allowed besides the bundle. It has to run before the bundle that uses it.
+  const isPlatformScript = (tag) => attr(tag, 'src') === PLATFORM_SCRIPT;
+  const appScripts = scripts.filter((tag) => !isPlatformScript(tag));
+  const platformIndex = scripts.findIndex(isPlatformScript);
+  if (appScripts.length !== 1) {
+    fail(`index.html must load exactly one app script, found ${String(appScripts.length)}`);
+  }
+  if (scripts.filter(isPlatformScript).length > 1) fail(`index.html loads ${PLATFORM_SCRIPT} more than once`);
+  if (platformIndex !== -1 && appScripts.length > 0 && platformIndex > scripts.indexOf(appScripts[0])) {
+    fail(`index.html: ${PLATFORM_SCRIPT} must come before the app bundle`);
   }
   for (const tag of scripts) {
     if (/\stype\s*=\s*(["'])module\1/i.test(tag)) fail(`index.html: module script left in build: ${tag}`);
@@ -119,6 +130,7 @@ if (!existsSync(htmlPath)) {
       fail(`index.html: inline script found: ${tag}`);
       continue;
     }
+    if (src === PLATFORM_SCRIPT) continue;
     // A classic script in <head> must be deferred to run after the DOM is parsed.
     if (!/\sdefer(\s|>|=)/i.test(tag)) fail(`index.html: script is not deferred: ${tag}`);
     checkLocalUrl(src, 'index.html <script>');
