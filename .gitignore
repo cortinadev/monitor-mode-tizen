@@ -1,0 +1,35 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+*.wgt
+*.tsbuildinfo
+
+# Signing material and device identity: never commit
+*.p12
+*.crt
+*.cer
+*.csr
+*.pem
+*.key
+*.pri
+*.pwd
+profiles.xml
+device-profile.xml
+.sign/
+author-signature.xml
+signature*.xml
+
+# Local configuration (TV IP, certificate profile name)
+.env
+.env.*
+!.env.example
+
+# Raw evidence stays local; only curated results are committed
+evidence/
+
+.DS_Store
+.claude/settings.local.json
+.claude/worktrees/
+*.log
