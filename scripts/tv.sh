@@ -30,7 +30,7 @@ CONFIG_XML="$ROOT/app/config.xml"
 WGT_NAME="MonitorMode.wgt"
 WGT_PATH="$ROOT/build/$WGT_NAME"
 ENV_KEYS="TV_IP TV_SDB_PORT TIZEN_CERT_PROFILE TIZEN_STUDIO_HOME"
-SETUP_DOC="docs/product.md, section 6 (Preparación y despliegue)"
+SETUP_DOC="docs/tv-setup.md"
 
 TIZEN=""
 SDB=""
