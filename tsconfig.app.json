@@ -1,0 +1,16 @@
+{
+  // App code that runs on the TV.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.app.tsbuildinfo",
+    // ES2021 is the newest library fully available in Chromium 85, the BROWSER_TARGET in
+    // vite.config.ts. Raise it only together with that target.
+    "target": "ES2021",
+    "lib": ["ES2021", "DOM", "DOM.Iterable"],
+    "useDefineForClassFields": true,
+    // No Node types here: app code must not depend on Node globals.
+    "types": ["vite/client"]
+  },
+  "include": ["app/src"],
+  "exclude": ["app/src/**/*.test.ts", "app/src/**/*.spec.ts"]
+}

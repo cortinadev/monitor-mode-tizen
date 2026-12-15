@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Monitor Mode</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <!--
+      Vite only bundles module entries, so the source tag is type="module". The build turns it
+      into one classic deferred script (see vite.config.ts): the packaged app loads from local
+      files, where ES modules and crossorigin may fail on the TV web runtime.
+    -->
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,38 @@
+{
+  "name": "monitor-mode-tizen",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Samsung Tizen TV web app that shows an HDMI input full screen, to use the TV as a computer monitor.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26"
+  },
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc -b",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "vite build && node scripts/verify-dist.mjs",
+    "preview": "vite preview",
+    "tv:check": "bash scripts/tv.sh check",
+    "tv:connect": "bash scripts/tv.sh connect",
+    "tv:package": "bash scripts/tv.sh package",
+    "tv:install": "bash scripts/tv.sh install",
+    "tv:run": "bash scripts/tv.sh run",
+    "tv:debug": "bash scripts/tv.sh debug",
+    "tv:uninstall": "bash scripts/tv.sh uninstall"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "26.6.12",
+    "eslint": "10.17.0",
+    "globals": "17.15.0",
+    "jsdom": "31.3.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.76.0",
+    "vite": "8.4.4",
+    "vitest": "5.1.2"
+  }
+}
