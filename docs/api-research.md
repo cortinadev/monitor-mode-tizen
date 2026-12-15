@@ -41,6 +41,7 @@ Nivel de privilegio tal como lo declara cada página. "Desde" es el campo `Since
 | `tizen.application.launchAppControl` | `(appControl, id?: ApplicationId, successCb?, errorCb?, replyCb?)`; errores: `NotFoundError`, `SecurityError`, `UnknownError` | `application.launch`, público | 2.0 | `TZ/application` |
 | `tizen.tvinputdevice.registerKey` / `registerKeyBatch` / `getKey` / `getSupportedKeys` | `registerKey(keyName)`; `registerKeyBatch(keyNames[], successCb?, errorCb?)`; `getKey(keyName) -> InputDeviceKey?`; `getSupportedKeys() -> InputDeviceKey[]` (sin las obligatorias) | `http://tizen.org/privilege/tv.inputdevice`, público | 2.3 | `SD/api-references/tizen-web-device-api-references/tvinputdevice-api.html` |
 | `webapis.productinfo.getModel()` / `getRealModel()` / `getFirmware()` | `() -> DOMString`, síncronas. `getVersion()` devuelve la versión del plugin, no la de Tizen | `http://developer.samsung.com/privilege/productinfo`, público; hay que cargar `<script src="$WEBAPIS/webapis/webapis.js">` en `index.html` | 2.3 | `SD/api-references/samsung-product-api-references/productinfo-api.html` |
+| `webapis.appcommon.setScreenSaver` | `(state: AppCommonScreenSaverState, onsuccess?, onerror?) -> void`; `SCREEN_SAVER_OFF = 0`, `SCREEN_SAVER_ON = 1`; `TypeMismatchError` si el parámetro no es del tipo esperado | La página no declara privilegio. Hay que cargar `<script src="$WEBAPIS/webapis/webapis.js">` | 2.3 (producto: TV, B2B) | `SD/api-references/samsung-product-api-references/appcommon-api.html` y `SD/guides/fundamentals/setting-screensaver.html` |
 
 Notas:
 
@@ -49,6 +50,7 @@ Notas:
 - **`zPosition`:** `FRONT` (por defecto) o `BEHIND`.
 - `getAvailableWindows` solo declara `"MAIN"`.
 - `PANEL` da el límite de resolución del panel, no su frecuencia. Documentado. No hay campo de refresco.
+- **Salvapantallas:** la guía de Samsung (`setting-screensaver.html`) dice que la API sirve para activarlo o desactivarlo y que la app debe desactivarlo mientras el usuario ve contenido sin pulsar teclas. Condición documentada: si "Auto Protection Time" está desactivado en los ajustes de la TV, llamar a `setScreenSaver` no tiene efecto. Consultado el 15-12-2026. Lo que no consta: si el ajuste persiste al salir de la app o al volver a la TV nativa (la app lo reaplica al arrancar y al volver a estar visible; ver `source-controller.ts`). Hipótesis hasta probarlo en la TV.
 - Soporte de la API: `getCapability("http://tizen.org/feature/tv.pip")` es `true` si el dispositivo soporta TV Window. Documentado (`getting-device-capabilities-using-systeminfo-api.html`).
 
 ## 3. Permisos recomendados para `config.xml`
@@ -58,8 +60,6 @@ Los nombres son los literales de las páginas. El fragmento no es un `config.xml
 ```xml
 <tizen:privilege name="http://tizen.org/privilege/tv.window"/>
 <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
-<!-- Solo si el código lo usa: -->
-<tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
 <tizen:privilege name="http://developer.samsung.com/privilege/productinfo"/>
 ```
 
@@ -67,11 +67,12 @@ Los nombres son los literales de las páginas. El fragmento no es un `config.xml
 |---|---|---|
 | `tv.window` | Obligatorio | Todas las funciones de `tvwindow` lo exigen y lanzan `SecurityError` sin él. |
 | `application.launch` | Obligatorio para `openNativeViewer` | Exigido por `launch("org.tizen.tv-viewer")`. Sin él, ese botón falla con `SecurityError`. |
-| `tv.inputdevice` | Condicional | Flechas, Enter y Back no necesitan registro ni este privilegio. Solo hace falta si se llama a `registerKey`, `getKey` o `getSupportedKeys` (teclas de color, Info, etc.). Si el prototipo se limita a flechas, Enter y Back, se puede omitir. El brief (sección 6) lo incluye; decidir según el diseño final de mando. |
-| `productinfo` | Condicional | Solo para `model` y `firmware` en `DeviceInfo`. Obliga a cargar `webapis.js` desde `$WEBAPIS`, que lo aporta la TV (no un CDN). Si P0 no necesita esos campos, `DeviceInfo.model` y `firmware` quedan en `null`, como permite el contrato. |
+| `productinfo` | Obligatorio para `model` y `firmware` | `app/config.xml` lo declara y el adaptador lo usa en `getDeviceInfo`: los resultados de hardware se registran con el modelo y el firmware exactos. Obliga a cargar `webapis.js` desde `$WEBAPIS`, que lo aporta la TV (no un CDN). Si la TV lo rechaza, `model` y `firmware` quedan en `null` (el panel dice `no disponible`) y el resto de la app no se ve afectado. |
+| Salvapantallas (`appcommon`) | Sin privilegio declarado | `webapis.appcommon.setScreenSaver` no declara privilegio en su página, así que no se añade ninguno. Reutiliza el `webapis.js` ya cargado. Hipótesis hasta probar que la TV no lo exige. |
 
 Privilegios **descartados**:
 
+- `tv.inputdevice` (público): `config.xml` ya **no lo declara** porque la app no registra ninguna tecla. Flechas, Enter y Back llegan sin registro (sección 5), y Home, Power y Source siguen siendo del sistema. Solo haría falta para `registerKey`, `getKey` o `getSupportedKeys` (teclas de color, Info, etc.); se vuelve a añadir si un diseño futuro de mando lo exige. El brief (sección 6) lo incluía; este documento prevalece.
 - `appmanager.kill` (nivel **partner**): cerrar otras apps; no se necesita ni está al alcance.
 - `appmanager.certificate` (**partner**), `application.info` y `apphistory.read` (públicos): sin uso en P0.
 - `system` (público): solo protege `platformVersion` de la capability **deprecada** `getCapabilities()`. Usar `getCapability()`, que no declara privilegio.
@@ -224,10 +225,16 @@ Estos proyectos y Skylight declaran `http://tizen.org/privilege/application.laun
 
 ## 11. Consecuencias para `contracts.ts`
 
-Ninguna obliga a cambiarlo. Observaciones para el orquestador:
+El contrato ya recoge dos necesidades que surgieron al implementar el prototipo (commit "move window rect and screensaver control into the platform contract"):
+
+- **`getWindowRect(): Promise<WindowRect>`**: devuelve `{ requested, effective }`. `requested` es el rectángulo del último `show()` correcto (`null` antes del primero) y `effective` lo que informa `tvwindow.getRect(..., 'px', 'MAIN')`. Sirve para la pregunta 1 de la sección 10: comprobar si la imagen llena la pantalla.
+- **`disableScreenSaver(): Promise<void>`**: llama a `webapis.appcommon.setScreenSaver(SCREEN_SAVER_OFF)` (sección 2). Si falta `webapis` o `appcommon`, rechaza con `not-supported`.
+
+Observaciones que siguen vigentes:
 
 - `onVideoChange` solo puede apoyarse en el listener de resolución. Para señal y fuente activa, el adaptador debe hacer polling moderado.
-- `openNativeViewer()` requiere `application.launch` en `config.xml`.
-- `DeviceInfo.chromiumVersion` no tiene API documentada; `null` es el valor honesto salvo que se parsee el user agent.
-- Opcional: `VideoInfo` podría incluir `aspectRatio` (la API lo da) y `DeviceInfo` el `PANEL` (ancho y alto). No es necesario en P0.
+- `openNativeViewer(id?)` requiere `application.launch` en `config.xml`.
+- `DeviceInfo.chromiumVersion` no tiene API documentada; el adaptador parsea `Chrome/<n>` del user agent y devuelve `null` si no aparece (hipótesis hasta verlo en la TV). `model` y `firmware` salen de `productinfo`.
+- Opcional, aún no incluido: `VideoInfo` podría incluir `aspectRatio` (la API lo da) y `DeviceInfo` el `PANEL` (ancho y alto). No es necesario en P0.
 - `PlatformErrorCode` no tiene código para `NotFoundError` ni `TypeMismatchError`; el mapeo propuesto de la sección 4 los absorbe en `not-supported` y `unknown`.
+- Los permisos que declara hoy `config.xml` son `tv.window`, `application.launch` y `productinfo` (sección 3).
