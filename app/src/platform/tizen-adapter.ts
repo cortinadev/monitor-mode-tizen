@@ -1,8 +1,8 @@
 /**
  * The only module that touches the `tizen` and `webapis` globals (AGENTS.md).
  *
- * Every failure, thrown synchronously or delivered to an error callback, leaves this file as a
- * PlatformError. Timeouts are not applied here: core/source-controller.ts wraps every call of both
+ * Every failure, thrown synchronously, delivered to an error callback or caused by platform data
+ * of an unexpected shape, leaves this file as a PlatformError. Timeouts are not applied here: core/source-controller.ts wraps every call of both
  * adapters with the same limit, so the mock exercises the same path.
  *
  * Nothing in this file has run on the QN90F yet: each behaviour is `documentado` or `hipótesis`
@@ -29,6 +29,7 @@ import type {
   TizenError,
   TizenErrorCallback,
   TizenGlobal,
+  TizenVideoResolution,
   TizenVideoSource,
   TizenVideoSourceSet,
   TizenWindowRect,
@@ -111,10 +112,16 @@ function invoke<T>(
   });
 }
 
-/** Runs synchronous platform code as a promise, so a throw becomes a rejection. */
-function deferred<T>(run: () => T): Promise<T> {
+/**
+ * Runs adapter code as a promise. Any throw or rejection leaves as a PlatformError for
+ * `operation`, including a TypeError raised by platform data that does not match the
+ * documented shape (the contract promises PlatformError only).
+ */
+function guarded<T>(operation: string, run: () => T | Promise<T>): Promise<T> {
   return new Promise<T>((resolve) => {
     resolve(run());
+  }).catch((error: unknown) => {
+    throw toPlatformError(error, operation);
   });
 }
 
@@ -126,8 +133,32 @@ function sync<T>(operation: string, run: () => T): T {
   }
 }
 
+/** A source object with the documented fields; anything else is ignored, never trusted. */
+function isVideoSource(value: unknown): value is TizenVideoSource {
+  if (typeof value !== 'object' || value === null) return false;
+  const source = value as { type?: unknown; number?: unknown };
+  return typeof source.type === 'string' && typeof source.number === 'number';
+}
+
 function isHdmi(source: TizenVideoSource): boolean {
   return source.type.toUpperCase() === 'HDMI';
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** Short printable form of unexpected platform data, for the diagnostics log. */
+function preview(value: unknown): string {
+  // JSON.stringify returns undefined for these, despite its declared type.
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') return String(value);
+  let text: string;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    text = Object.prototype.toString.call(value);
+  }
+  return text.length > 120 ? `${text.slice(0, 117)}...` : text;
 }
 
 class TizenPlatform implements MonitorPlatform {
@@ -149,55 +180,71 @@ class TizenPlatform implements MonitorPlatform {
     this.report = report;
   }
 
-  async listInputs(): Promise<InputSource[]> {
+  listInputs(): Promise<InputSource[]> {
     const operation = 'systeminfo.getPropertyValue(VIDEOSOURCE)';
-    const systeminfo = this.api('systeminfo', operation);
-    const set = await invoke<TizenVideoSourceSet>(operation, (resolve, reject) => {
-      systeminfo.getPropertyValue('VIDEOSOURCE', resolve, reject);
-    });
+    return guarded(operation, async () => {
+      const systeminfo = this.api('systeminfo', operation);
+      const set = await invoke<TizenVideoSourceSet | null | undefined>(operation, (resolve, reject) => {
+        systeminfo.getPropertyValue('VIDEOSOURCE', resolve, reject);
+      });
 
-    const inputs = new Map<SourceId, InputSource>();
-    this.sources.clear();
-    const add = (list: readonly TizenVideoSource[] | undefined, connected: boolean): void => {
-      for (const source of list ?? []) {
-        const port = source.number;
-        if (!isHdmi(source) || !Number.isInteger(port) || port < 1) continue;
-        const id = sourceIdFor(port);
-        // A port listed as connected wins over a stale "disconnected" entry.
-        if (inputs.has(id)) continue;
-        inputs.set(id, { id, port, connected });
-        this.sources.set(id, source);
-      }
-    };
-    add(set.connected, true);
-    add(set.disconnected, false);
-    return [...inputs.values()].sort((a, b) => a.port - b.port);
+      const inputs = new Map<SourceId, InputSource>();
+      this.sources.clear();
+      const add = (list: unknown, connected: boolean): void => {
+        if (list === undefined || list === null) return;
+        if (!Array.isArray(list)) {
+          this.report(`VIDEOSOURCE: se ignora una lista que no es un array: ${preview(list)}`);
+          return;
+        }
+        for (const source of list as unknown[]) {
+          // One malformed entry must not hide the valid ones.
+          if (!isVideoSource(source)) {
+            this.report(`VIDEOSOURCE: se ignora una fuente mal formada: ${preview(source)}`);
+            continue;
+          }
+          const port = source.number;
+          if (!isHdmi(source) || !Number.isInteger(port) || port < 1) continue;
+          const id = sourceIdFor(port);
+          // A port listed as connected wins over a stale "disconnected" entry.
+          if (inputs.has(id)) continue;
+          inputs.set(id, { id, port, connected });
+          this.sources.set(id, source);
+        }
+      };
+      add(set?.connected, true);
+      add(set?.disconnected, false);
+      return [...inputs.values()].sort((a, b) => a.port - b.port);
+    });
   }
 
-  async selectInput(id: SourceId): Promise<void> {
+  selectInput(id: SourceId): Promise<void> {
     const operation = 'tvwindow.setSource';
-    const tvwindow = this.api('tvwindow', operation);
-    if (!this.sources.has(id)) await this.listInputs();
-    const source = this.sources.get(id);
-    if (source === undefined) {
-      throw new PlatformError('invalid-source', operation, `${id} no figura en VIDEOSOURCE`);
-    }
-    await invoke<undefined>(operation, (resolve, reject) => {
-      tvwindow.setSource(source, () => { resolve(undefined); }, reject, 'MAIN');
+    return guarded(operation, async () => {
+      const tvwindow = this.api('tvwindow', operation);
+      if (!this.sources.has(id)) await this.listInputs();
+      const source = this.sources.get(id);
+      if (source === undefined) {
+        throw new PlatformError('invalid-source', operation, `${id} no figura en VIDEOSOURCE`);
+      }
+      await invoke<undefined>(operation, (resolve, reject) => {
+        tvwindow.setSource(source, () => { resolve(undefined); }, reject, 'MAIN');
+      });
     });
   }
 
-  async showVideo(): Promise<void> {
-    try {
-      await this.show(FULL_SCREEN_PX);
-    } catch (error) {
-      const name = error instanceof PlatformError ? error.nativeName : null;
-      if (name !== 'InvalidValuesError' && name !== 'NotSupportedError') throw error;
-      this.report(
-        `show() rechazó ${FULL_SCREEN_PX.join(' ')} (${name}); se reintenta con ${FULL_SCREEN_PERCENT.join(' ')}`,
-      );
-      await this.show(FULL_SCREEN_PERCENT);
-    }
+  showVideo(): Promise<void> {
+    return guarded('tvwindow.show', async () => {
+      try {
+        await this.show(FULL_SCREEN_PX);
+      } catch (error) {
+        const name = error instanceof PlatformError ? error.nativeName : null;
+        if (name !== 'InvalidValuesError' && name !== 'NotSupportedError') throw error;
+        this.report(
+          `show() rechazó ${FULL_SCREEN_PX.join(' ')} (${name}); se reintenta con ${FULL_SCREEN_PERCENT.join(' ')}`,
+        );
+        await this.show(FULL_SCREEN_PERCENT);
+      }
+    });
   }
 
   private async show(rectangle: readonly string[]): Promise<void> {
@@ -210,7 +257,7 @@ class TizenPlatform implements MonitorPlatform {
   }
 
   getActiveInput(): Promise<SourceId | null> {
-    return deferred(() => {
+    return guarded('tvwindow.getSource', () => {
       const source = this.readSource();
       if (source === null || !isHdmi(source)) return null;
       return Number.isInteger(source.number) && source.number > 0 ? sourceIdFor(source.number) : null;
@@ -218,7 +265,7 @@ class TizenPlatform implements MonitorPlatform {
   }
 
   getSignal(): Promise<SignalState> {
-    return deferred(() => {
+    return guarded('tvwindow.getSource', () => {
       const signal = this.readSource()?.signal;
       // null or undefined means the TV could not tell: never report it as absent.
       if (signal === true) return 'present';
@@ -227,27 +274,34 @@ class TizenPlatform implements MonitorPlatform {
     });
   }
 
+  /** getSource('MAIN'); null when the TV returns nothing usable (undefined included). */
   private readSource(): TizenVideoSource | null {
     const operation = 'tvwindow.getSource';
     const tvwindow = this.api('tvwindow', operation);
-    return sync(operation, () => tvwindow.getSource('MAIN'));
+    const source: unknown = sync(operation, () => tvwindow.getSource('MAIN'));
+    if (source === null || source === undefined) return null;
+    if (!isVideoSource(source)) {
+      this.report(`getSource(MAIN) devolvió un valor mal formado: ${preview(source)}`);
+      return null;
+    }
+    return source;
   }
 
   getVideoInfo(): Promise<VideoInfo | null> {
-    return deferred(() => {
-      const operation = 'tvwindow.getVideoResolution';
+    const operation = 'tvwindow.getVideoResolution';
+    return guarded(operation, () => {
       const tvwindow = this.api('tvwindow', operation);
-      const resolution = sync(operation, () => tvwindow.getVideoResolution('MAIN'));
-      if (resolution === null) return null;
-      const { width, height, frequency } = resolution;
+      const resolution: unknown = sync(operation, () => tvwindow.getVideoResolution('MAIN'));
+      if (typeof resolution !== 'object' || resolution === null) return null;
+      const { width, height, frequency } = resolution as Partial<Record<keyof TizenVideoResolution, unknown>>;
       // Reported verbatim, zeros included: what the TV returns without signal is a P0 question.
-      if (![width, height, frequency].every((value) => Number.isFinite(value))) return null;
+      if (!isFiniteNumber(width) || !isFiniteNumber(height) || !isFiniteNumber(frequency)) return null;
       return toVideoInfo(width, height, frequency);
     });
   }
 
   getDeviceInfo(): Promise<DeviceInfo> {
-    return deferred(() => this.readDeviceInfo());
+    return guarded('getDeviceInfo', () => this.readDeviceInfo());
   }
 
   private readDeviceInfo(): DeviceInfo {
@@ -311,20 +365,22 @@ class TizenPlatform implements MonitorPlatform {
     }
   }
 
-  async openNativeViewer(id?: SourceId): Promise<void> {
+  openNativeViewer(id?: SourceId): Promise<void> {
     const operation = `application.launch(${NATIVE_VIEWER_APP_ID})`;
-    const application = this.api('application', operation);
-    if (id !== undefined) {
-      // Community apps select the HDMI first so the viewer opens on it (ADR 0002, arn0-tv).
-      // Leaving to the native TV matters more than the input, so a failure here only reports.
-      try {
-        await withTimeout(this.selectInput(id), NATIVE_VIEWER_SOURCE_DEADLINE_MS, 'tvwindow.setSource');
-      } catch (error) {
-        this.report(`setSource(${id}) antes de abrir la TV nativa falló: ${describeError(error)}. Se abre igualmente.`);
+    return guarded(operation, async () => {
+      const application = this.api('application', operation);
+      if (id !== undefined) {
+        // Community apps select the HDMI first so the viewer opens on it (ADR 0002, arn0-tv).
+        // Leaving to the native TV matters more than the input, so a failure here only reports.
+        try {
+          await withTimeout(this.selectInput(id), NATIVE_VIEWER_SOURCE_DEADLINE_MS, 'tvwindow.setSource');
+        } catch (error) {
+          this.report(`setSource(${id}) antes de abrir la TV nativa falló: ${describeError(error)}. Se abre igualmente.`);
+        }
       }
-    }
-    await invoke<undefined>(operation, (resolve, reject) => {
-      application.launch(NATIVE_VIEWER_APP_ID, () => { resolve(undefined); }, reject);
+      await invoke<undefined>(operation, (resolve, reject) => {
+        application.launch(NATIVE_VIEWER_APP_ID, () => { resolve(undefined); }, reject);
+      });
     });
   }
 
@@ -335,29 +391,33 @@ class TizenPlatform implements MonitorPlatform {
     sync(operation, () => { application.getCurrentApplication().exit(); });
   }
 
-  async getWindowRect(): Promise<WindowRect> {
+  getWindowRect(): Promise<WindowRect> {
     const operation = 'tvwindow.getRect';
-    const tvwindow = this.api('tvwindow', operation);
-    const rect = await invoke<TizenWindowRect>(operation, (resolve, reject) => {
-      tvwindow.getRect(resolve, reject, 'px', 'MAIN');
+    return guarded(operation, async () => {
+      const tvwindow = this.api('tvwindow', operation);
+      const rect = await invoke<TizenWindowRect>(operation, (resolve, reject) => {
+        tvwindow.getRect(resolve, reject, 'px', 'MAIN');
+      });
+      return { requested: this.requestedRect, effective: [...rect].map(String) };
     });
-    return { requested: this.requestedRect, effective: [...rect].map(String) };
   }
 
-  async disableScreenSaver(): Promise<void> {
+  disableScreenSaver(): Promise<void> {
     const operation = 'appcommon.setScreenSaver(SCREEN_SAVER_OFF)';
-    if (this.webapis === undefined) {
-      throw new PlatformError('not-supported', operation, 'webapis no está definido: $WEBAPIS/webapis/webapis.js no se cargó');
-    }
-    const appcommon = this.webapis.appcommon;
-    if (appcommon?.setScreenSaver === undefined) {
-      throw new PlatformError('not-supported', operation, 'webapis.appcommon.setScreenSaver no está disponible');
-    }
-    const screenSaver = appcommon as Required<Pick<typeof appcommon, 'setScreenSaver'>>;
-    // SCREEN_SAVER_OFF is documented as 0; the constant is preferred when present.
-    const off = appcommon.AppCommonScreenSaverState?.SCREEN_SAVER_OFF ?? 0;
-    await invoke<undefined>(operation, (resolve, reject) => {
-      screenSaver.setScreenSaver(off, () => { resolve(undefined); }, reject);
+    return guarded(operation, async () => {
+      if (this.webapis === undefined) {
+        throw new PlatformError('not-supported', operation, 'webapis no está definido: $WEBAPIS/webapis/webapis.js no se cargó');
+      }
+      const appcommon = this.webapis.appcommon;
+      if (appcommon?.setScreenSaver === undefined) {
+        throw new PlatformError('not-supported', operation, 'webapis.appcommon.setScreenSaver no está disponible');
+      }
+      const screenSaver = appcommon as Required<Pick<typeof appcommon, 'setScreenSaver'>>;
+      // SCREEN_SAVER_OFF is documented as 0; the constant is preferred when present.
+      const off = appcommon.AppCommonScreenSaverState?.SCREEN_SAVER_OFF ?? 0;
+      await invoke<undefined>(operation, (resolve, reject) => {
+        screenSaver.setScreenSaver(off, () => { resolve(undefined); }, reject);
+      });
     });
   }
 

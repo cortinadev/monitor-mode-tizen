@@ -180,13 +180,61 @@ describe('listInputs', () => {
     expect(await failure(platform.listInputs())).toMatchObject({ code: 'not-supported' });
   });
 
-  it.fails('BUG (low): one malformed VIDEOSOURCE entry should not make the whole list fail', async () => {
-    // A source without `type` makes isHdmi() throw a TypeError inside the async method, so the
-    // promise rejects with a TypeError (not a PlatformError) and no input at all is listed.
-    const { platform } = setup({}, (tv) => {
+  it('one malformed VIDEOSOURCE entry is skipped and reported; the others are listed', async () => {
+    // Was BUG (low): a source without `type` made isHdmi() throw a TypeError, so the promise
+    // rejected with a TypeError (not a PlatformError) and no input at all was listed.
+    const { platform, reports } = setup({}, (tv) => {
       tv.connected = [hdmi(1), { number: 2 } as unknown as ReturnType<typeof hdmi>];
     });
-    expect(await value(platform.listInputs())).toEqual([{ id: 'HDMI:1', port: 1, connected: true }]);
+    // The original expectation left out the fake TV's disconnected ports 3 and 4, which are
+    // well formed and must still be listed.
+    expect(await value(platform.listInputs())).toEqual([
+      { id: 'HDMI:1', port: 1, connected: true },
+      { id: 'HDMI:3', port: 3, connected: false },
+      { id: 'HDMI:4', port: 4, connected: false },
+    ]);
+    expect(reports).toEqual(['VIDEOSOURCE: se ignora una fuente mal formada: {"number":2}']);
+  });
+
+  /** A platform whose VIDEOSOURCE answer is exactly `set`, whatever its shape. */
+  function withVideoSource(set: unknown): { platform: MonitorPlatform; reports: string[] } {
+    const tv = new FakeTv();
+    const reports: string[] = [];
+    const platform = createTizenPlatform({
+      env: {
+        tizen: {
+          ...tv.tizen,
+          systeminfo: {
+            getPropertyValue: (_property, onSuccess) => {
+              setTimeout(() => {
+                onSuccess(set as Parameters<typeof onSuccess>[0]);
+              }, 0);
+            },
+            getCapability: () => '9.0',
+          },
+        },
+        webapis: undefined,
+        userAgent: TV_USER_AGENT,
+      },
+      report: (message) => reports.push(message),
+    });
+    if (platform === null) throw new Error('expected a platform');
+    return { platform, reports };
+  }
+
+  it('entries that are not objects, or lists that are not arrays, are skipped and reported too', async () => {
+    const { platform, reports } = withVideoSource({
+      connected: [null, 'HDMI1', hdmi(2), { type: 'HDMI', number: '3' }],
+      disconnected: { 0: hdmi(4) },
+    });
+    expect(await value(platform.listInputs())).toEqual([{ id: 'HDMI:2', port: 2, connected: true }]);
+    expect(reports).toHaveLength(4);
+    expect(reports[3]).toContain('no es un array');
+  });
+
+  it('a null VIDEOSOURCE value lists nothing instead of crashing', async () => {
+    const { platform } = withVideoSource(null);
+    expect(await value(platform.listInputs())).toEqual([]);
   });
 });
 
@@ -337,12 +385,36 @@ describe('getActiveInput and getSignal', () => {
     expect(await failure(platform.getActiveInput())).toMatchObject({ code: 'permission-denied' });
   });
 
-  it.fails('BUG (low): getSource returning undefined should give null, not a TypeError', async () => {
-    // The hand-written type says `TizenVideoSource | null`; `undefined` passes the `=== null`
-    // check and isHdmi(undefined) throws. getSignal copes thanks to `?.`, getActiveInput does not.
+  it('getSource returning undefined gives null, like null', async () => {
+    // Was BUG (low): `undefined` passed the `=== null` check and isHdmi(undefined) threw.
     const { tv, platform } = setup();
     tv.getSourceResult = () => undefined as unknown as null;
     expect(await value(platform.getActiveInput())).toBeNull();
+    expect(await value(platform.getSignal())).toBe('unknown');
+  });
+
+  it('a malformed getSource value is null/unknown and reported, never a TypeError', async () => {
+    const { tv, platform, reports } = setup();
+    tv.getSourceResult = () => ({ number: 1, signal: true }) as unknown as ReturnType<typeof hdmi>;
+    expect(await value(platform.getActiveInput())).toBeNull();
+    expect(await value(platform.getSignal())).toBe('unknown');
+    expect(reports[0]).toContain('getSource(MAIN) devolvió un valor mal formado');
+  });
+});
+
+describe('unexpected platform data never leaks a TypeError', () => {
+  it('a getRect answer that is not a list rejects with a PlatformError for tvwindow.getRect', async () => {
+    const { tv, platform } = setup();
+    tv.effectiveRect = null as unknown as readonly string[];
+    expect(await failure(platform.getWindowRect())).toMatchObject({ operation: 'tvwindow.getRect', nativeName: 'TypeError' });
+  });
+
+  it('a resolution that is not an object, or has non-numeric fields, is null', async () => {
+    const { tv, platform } = setup();
+    tv.resolution = 5 as unknown as null;
+    expect(await value(platform.getVideoInfo())).toBeNull();
+    tv.resolution = { width: '3840', height: 2160, frequency: 60 } as unknown as null;
+    expect(await value(platform.getVideoInfo())).toBeNull();
   });
 });
 
