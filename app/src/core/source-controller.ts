@@ -22,7 +22,7 @@ import {
   type SourceId,
   type VideoInfo,
 } from '../platform/contracts';
-import type { PrototypePlatform, WindowRect } from '../platform/extensions';
+import type { MonitorPlatform, WindowRect } from '../platform/contracts';
 import { describeError, inputLabel, withTimeout } from '../platform/normalize';
 import { Poller } from './poller';
 import type { Settings } from './settings';
@@ -145,7 +145,7 @@ const REASON_LABELS: Record<SwitchReason, string> = {
 };
 
 export class SourceController {
-  private readonly platform: PrototypePlatform;
+  private readonly platform: MonitorPlatform;
   private readonly settings: Settings;
   private readonly log: EventLog;
   private readonly timing: ControllerTiming;
@@ -164,7 +164,7 @@ export class SourceController {
   private disposed = false;
 
   constructor(
-    platform: PrototypePlatform,
+    platform: MonitorPlatform,
     settings: Settings,
     log: EventLog,
     timing: ControllerTiming = DEFAULT_TIMING,

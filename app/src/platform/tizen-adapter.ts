@@ -2,7 +2,7 @@
  * The only module that touches the `tizen` and `webapis` globals (AGENTS.md).
  *
  * Every failure, thrown synchronously or delivered to an error callback, leaves this file as a
- * PlatformError. Timeouts are not applied here: core/platform-call.ts wraps every call of both
+ * PlatformError. Timeouts are not applied here: core/source-controller.ts wraps every call of both
  * adapters with the same limit, so the mock exercises the same path.
  *
  * Nothing in this file has run on the QN90F yet: each behaviour is `documentado` or `hipótesis`
@@ -17,7 +17,7 @@ import {
   type SourceId,
   type VideoInfo,
 } from './contracts';
-import type { PlatformOptions, PrototypePlatform, WindowRect } from './extensions';
+import type { PlatformOptions, MonitorPlatform, WindowRect } from './contracts';
 import {
   describeError,
   parseChromiumVersion,
@@ -64,7 +64,7 @@ export function readTizenEnvironment(): TizenEnvironment {
  */
 export function createTizenPlatform(
   options: PlatformOptions & { env?: TizenEnvironment } = {},
-): PrototypePlatform | null {
+): MonitorPlatform | null {
   const env = options.env ?? readTizenEnvironment();
   if (env.tizen === undefined) return null;
   return new TizenPlatform(env, options.report ?? (() => undefined));
@@ -130,7 +130,7 @@ function isHdmi(source: TizenVideoSource): boolean {
   return source.type.toUpperCase() === 'HDMI';
 }
 
-class TizenPlatform implements PrototypePlatform {
+class TizenPlatform implements MonitorPlatform {
   readonly kind = 'tizen';
   private readonly tizen: TizenGlobal;
   private readonly webapis: WebApisGlobal | undefined;

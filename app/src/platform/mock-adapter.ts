@@ -21,7 +21,7 @@ import {
   type SourceId,
   type VideoInfo,
 } from './contracts';
-import type { PlatformOptions, PrototypePlatform, WindowRect } from './extensions';
+import type { PlatformOptions, MonitorPlatform, WindowRect } from './contracts';
 import { isTizenUserAgent, parseChromiumVersion, portOf, sourceIdFor, toVideoInfo } from './normalize';
 
 export const MOCK_SCENARIOS = [
@@ -81,7 +81,7 @@ export interface MockOptions extends PlatformOptions {
   userAgent?: string;
 }
 
-export function createMockPlatform(options: MockOptions = {}): PrototypePlatform {
+export function createMockPlatform(options: MockOptions = {}): MonitorPlatform {
   const userAgent = options.userAgent ?? navigator.userAgent;
   if (isTizenUserAgent(userAgent)) {
     throw new Error('The mock platform must never run on a TV');
@@ -89,7 +89,7 @@ export function createMockPlatform(options: MockOptions = {}): PrototypePlatform
   return new MockPlatform(options, userAgent);
 }
 
-class MockPlatform implements PrototypePlatform {
+class MockPlatform implements MonitorPlatform {
   readonly kind = 'mock';
   private readonly scenarios: ReadonlySet<MockScenario>;
   private readonly plane: HTMLElement | null;

@@ -10,7 +10,7 @@ import { browserStorage, Settings } from './core/settings';
 import { INITIAL_STATE, SourceController } from './core/source-controller';
 import { EventLog } from './diagnostics/logger';
 import { PlatformError } from './platform/contracts';
-import type { PrototypePlatform } from './platform/extensions';
+import type { MonitorPlatform } from './platform/contracts';
 import { createMockPlatform, parseMockScenarios } from './platform/mock-adapter';
 import { describeError, isTizenUserAgent } from './platform/normalize';
 import { createTizenPlatform } from './platform/tizen-adapter';
@@ -31,7 +31,7 @@ window.addEventListener('unhandledrejection', (event) => {
 });
 
 type PlatformChoice =
-  | { ok: true; platform: PrototypePlatform; label: string }
+  | { ok: true; platform: MonitorPlatform; label: string }
   | { ok: false; error: PlatformError };
 
 function choosePlatform(root: HTMLElement): PlatformChoice {
