@@ -6,8 +6,8 @@ Estados: `pendiente`, `en curso`, `bloqueado`, `hecho`.
 
 | ID | Entrega | Responsable | Depende de | Aceptación | Estado |
 |---|---|---|---|---|---|
-| P0-00 | Repositorio, reglas y contrato de plataforma | Orquestador | — | Repo público sin datos privados | en curso |
-| P0-01 | Auditoría de APIs y permisos | Orquestador, `documenter` | — | Firmas, permisos, fuentes y límites documentados | en curso |
+| P0-00 | Repositorio, reglas y contrato de plataforma | Orquestador | — | Repo público sin datos privados | hecho |
+| P0-01 | Auditoría de APIs y permisos | Orquestador, `documenter` | — | Firmas, permisos, fuentes y límites documentados | hecho |
 | P0-02 | Build, empaquetado y despliegue | `developer`, propietario | — | `.wgt` firmado e instalado, o bloqueo documentado | en curso |
 | P0-03 | HDMI transparente y cambio de entrada | `developer`, `tester` | P0-01, P0-02 | Imagen real en la TV, selector mínimo, manejo de errores | pendiente |
 | P0-04 | Protocolo A/B | `tester` | — | Matriz reproducible y plan de medición | en curso |
