@@ -5,6 +5,9 @@ import { defineConfig } from 'vitest/config';
 
 const projectRoot = import.meta.dirname;
 const appRoot = resolve(projectRoot, 'app');
+const packageJson = JSON.parse(readFileSync(resolve(projectRoot, 'package.json'), 'utf8')) as {
+  version: string;
+};
 
 /**
  * Single source of the compilation target for JS and CSS.
@@ -77,6 +80,12 @@ export default defineConfig({
   // certificate profile for scripts/tv.sh and must never reach the bundle.
   envDir: appRoot,
   plugins: [tizenManifest(), classicScriptHtml()],
+  // Shown in the diagnostics panel. The build time tells apart TV installs that share a version.
+  // Types: app/src/build-info.d.ts.
+  define: {
+    __APP_VERSION__: JSON.stringify(packageJson.version),
+    __BUILD_TIME__: JSON.stringify(new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC'),
+  },
   build: {
     outDir: resolve(projectRoot, 'dist'),
     emptyOutDir: true,
