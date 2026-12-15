@@ -190,7 +190,24 @@ Estos puntos no figuran en ninguna página leída. Se tratan como hipótesis y s
 - **Apagar el panel y seguir detectando HDMI**, arrancar siempre en la app, desactivar Local Dimming: fuera de las páginas leídas.
 - **Soporte Apple Silicon** del SDK: solo se menciona Intel.
 
-## 9. Preguntas para la TV real
+## 9. Evidencia comunitaria (hipótesis para el QN90F)
+
+Datos de código MIT de terceros, leídos por el orquestador; no los he verificado yo y no proceden de Samsung. No son evidencia sobre el QN90F: todo es **hipótesis** hasta probarlo en la TV.
+
+| Proyecto | Commit y archivo | TV probada por su autor | Qué hace |
+|---|---|---|---|
+| Padthru (`github.com/labanmne/padthru`) | `026e1c0`, `tv/main.js` | Q70A, Tizen 6.0 | Llama a `setSource` y **después** a `show(MAIN, BEHIND)`; usa el objeto de fuente original de `VIDEOSOURCE`; espera 1,5 s tras cambiar para leer la señal; `getVideoResolution().frequency` llegaba en centésimas de Hz (lo normaliza si es mayor que 1000), aunque Samsung documenta Hz. |
+| arn0-tv (`github.com/NelsonEU/arn0-tv`) | `b35c292`, `src/js/inputs.js` | Q70B, Tizen 6.5 | Para abrir un HDMI concreto en el visor nativo: `setSource(fuente)` y luego `launch("org.tizen.tv-viewer")`. |
+| Prism (`github.com/shriram-ethiraj/prism`) | `c64920e`, `src/platform.ts` | Odyssey G70B | Mismo patrón `setSource` y `launch("org.tizen.tv-viewer")`. |
+
+Estos proyectos y Skylight declaran `http://tizen.org/privilege/application.launch`, lo que coincide con la referencia oficial de Tizen (sección 2). Implicaciones, siempre como hipótesis:
+
+- Orden `setSource` y luego `show` (el brief propone lo contrario; probar ambos).
+- Normalizar `frequency` si la unidad es incierta y no asumir Hz sin medirlo.
+- Dejar un margen antes de leer `signal` tras cambiar de fuente.
+- `openNativeViewer` podría fijar antes el HDMI con `setSource`; esto responde en parte a la laguna de la sección 8 sobre tv-viewer, pero solo en TV de otros modelos.
+
+## 10. Preguntas para la TV real
 
 1. ¿`show(..., 'MAIN', 'BEHIND')` seguido de `setSource` (y al revés) muestra HDMI a pantalla completa en el QN90F? ¿`getRect` devuelve 1920x1080 o 3840x2160?
 2. ¿`getSource('MAIN').signal` es `true`/`false` o `null` con el PC encendido, en reposo y desconectado? ¿Cambia sin llamar de nuevo?
@@ -200,9 +217,12 @@ Estos puntos no figuran en ninguna página leída. Se tratan como hipótesis y s
 6. ¿`getCapability("http://tizen.org/feature/platform.version")` devuelve "9.0" sin `system`? ¿Contiene el user agent la versión de Chromium?
 7. ¿Qué ocurre con `hide()` y con la pulsación larga de Back?
 8. ¿Se mantienen HDR, VRR y modo Juego dentro de TVWindow? (Gate P0-06, con el método A/B del brief.)
-9. ¿El instalador del SDK y `tizen`/`sdb` funcionan en la Mac del propietario (Intel o ARM)?
+9. ¿En qué unidad llega `frequency` (Hz o centésimas de Hz)?
+10. ¿Qué orden funciona, `setSource` y luego `show`, o al revés?
+11. Tras `setSource` y `launch("org.tizen.tv-viewer")`, ¿el visor nativo conserva el HDMI fijado?
+12. ¿El instalador del SDK y `tizen`/`sdb` funcionan en la Mac del propietario (Intel o ARM)?
 
-## 10. Consecuencias para `contracts.ts`
+## 11. Consecuencias para `contracts.ts`
 
 Ninguna obliga a cambiarlo. Observaciones para el orquestador:
 
